@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: N803, N806
-"""Route Qwen3.5/3.6 Gated DeltaNet prefill to an optimized Metal kernel.
+"""Route Qwen3.5/3.6/4 Gated DeltaNet prefill to an optimized Metal kernel.
 
-Default route: ``gated_delta_pipelined`` — the exact sequential recurrence
-with 8 lanes per value row, 16-row threadgroups and a software-pipelined,
-unrolled 12-token block (Qwen3.8 16/48 heads, T=8191: 3.0 ms vs 4.9 ms per
-layer call for ``gated_delta_blocked_seq`` on M5 Ultra). Layouts it does not
-cover run ``gated_delta_blocked_seq``: threadgroup-staged k/q/v blocks,
-register-resident state, Dv/32 split, fp32-exact state (rel-err ~5e-8). Both
-kernels assume 128-wide heads, so the route only engages for Dk = Dv = 128.
+Default route (``_IMPL = "auto"``): routes long ``bf16``/``fp16`` prefill
+(``T >= _NAX_MIN_T``, default 2048) with NAX-supported head layouts to upstream
+``mx.fast.gated_delta_update`` (#5074 NAX kernel), and uses ``gated_delta_pipelined``
+below the threshold or for unsupported dtypes/layouts. ``_IMPL = "pipelined"``
+(or ``OMLX_GDN_PREFILL_IMPL=pipelined``) reverts cleanly to the pipelined path.
+
+Layouts ``gated_delta_pipelined`` does not cover run ``gated_delta_blocked_seq``:
+threadgroup-staged k/q/v blocks, register-resident state, Dv/32 split,
+fp32-exact state (rel-err ~5e-8). Both kernels assume 128-wide heads, so the
+route only engages for Dk = Dv = 128.
 
 Optional route (``_IMPL = "chunked"``): the FLA chunked WY-representation
 kernels — accuracy-validated but slower than the stock kernel E2E; kept for
@@ -20,16 +23,34 @@ masked/vectorized paths keep the original kernel.
 """
 
 import logging
+import os
 
 import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Prefill kernel: "pipelined" | "blocked_seq" | "chunked".
-_IMPL = "pipelined"
+# Prefill kernel: "auto" | "nax" | "pipelined" | "blocked_seq" | "chunked".
+_IMPL = "auto"
 # Minimum prefill length that takes the Metal kernel.
 _MIN_T = 64
+# Minimum prefill length where MLX native NAX kernel outperforms pipelined.
+_NAX_MIN_T = 2048
+# Head pairs (Hk, Hv) covered by upstream metal/gated_delta_update.cpp.
+_NAX_SUPPORTED_HEADS = frozenset(
+    {(16, 16), (16, 32), (16, 48), (16, 64), (24, 24), (32, 32)}
+)
+
+
+def _can_use_mlx_nax(q, v, min_t: int) -> bool:
+    """Return True when upstream ``mx.fast.gated_delta_update`` supports this prefill."""
+    q_dtype = getattr(q, "dtype", None)
+    return (
+        hasattr(mx.fast, "gated_delta_update")
+        and q.shape[1] >= min_t
+        and (q.shape[2], v.shape[2]) in _NAX_SUPPORTED_HEADS
+        and (q_dtype is None or q_dtype != mx.float32)
+    )
 
 
 def apply_qwen35_gdn_prefill_patch() -> bool:
@@ -59,7 +80,11 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
         "chunked": gated_delta_chunked_metal,
         "blocked_seq": gated_delta_blocked_seq,
     }
-    fast_prefill = kernels[_IMPL]
+    impl = os.environ.get("OMLX_GDN_PREFILL_IMPL", _IMPL).strip().lower()
+    nax_min_t = int(os.environ.get("OMLX_GDN_NAX_MIN_T", _NAX_MIN_T))
+    fast_prefill = (
+        kernels["pipelined"] if impl in ("auto", "nax") else kernels[impl]
+    )
 
     def gated_delta_update_metal(
         q,
@@ -107,6 +132,13 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
             and a.ndim == 3  # scalar per-head gating
         ):
             g, beta = gd._compute_g_beta(A_log, a, b, dt_bias)
+            if (impl == "auto" and _can_use_mlx_nax(q, v, nax_min_t)) or (
+                impl == "nax" and _can_use_mlx_nax(q, v, _MIN_T)
+            ):
+                out = mx.fast.gated_delta_update(
+                    q, k, v, g, beta, initial_state=state
+                )
+                return out[0], out[1]
             return fast_prefill(q, k, v, g, beta, state)
         return original(
             q, k, v, a, b, A_log, dt_bias, state, mask, use_kernel=use_kernel
@@ -116,9 +148,10 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
     gd.gated_delta_update = gated_delta_update_metal
     _PATCHED = True
     logger.info(
-        "Qwen3.5/3.6 GDN prefill kernel patch applied (Metal, impl=%s, min_t=%d)",
-        _IMPL,
+        "Qwen3.5/3.6/4 GDN prefill kernel patch applied (Metal, impl=%s, min_t=%d, nax_min_t=%d)",
+        impl,
         _MIN_T,
+        nax_min_t,
     )
     return True
 

@@ -462,3 +462,136 @@ def test_pipelined_falls_back_for_unsupported_layouts(monkeypatch):
     v = mx.zeros((1, 8, 4, 128), dtype=mx.bfloat16)
     assert gdn.gated_delta_pipelined_supported(q, q, v)
     assert not gdn.gated_delta_pipelined_supported(q, q, v.astype(mx.float32))
+
+
+def test_prefill_patch_auto_routes_mlx_nax_at_and_above_threshold(monkeypatch):
+    import omlx.custom_kernels.attention.gated_delta as kernels
+    import omlx.patches.qwen35_gdn_chunked as patch
+
+    gd, _ = _install_fake_qwen35(monkeypatch)
+    monkeypatch.setattr(patch.mx.metal, "is_available", lambda: True)
+    monkeypatch.delenv("OMLX_GDN_PREFILL_IMPL", raising=False)
+    monkeypatch.delenv("OMLX_GDN_NAX_MIN_T", raising=False)
+
+    nax_calls = []
+
+    def fake_nax(q, k, v, g, beta, initial_state=None):
+        nax_calls.append((q.shape, v.shape, initial_state))
+        return ["nax_y", "nax_state"]
+
+    monkeypatch.setattr(patch.mx.fast, "gated_delta_update", fake_nax, raising=False)
+    monkeypatch.setattr(
+        kernels,
+        "gated_delta_pipelined",
+        lambda *args: pytest.fail("pipelined should not run for T>=2048 bf16/fp16 NAX heads"),
+    )
+
+    assert patch.apply_qwen35_gdn_prefill_patch() is True
+    q = _Tensor((1, 2048, 16, 128))
+    v = _Tensor((1, 2048, 32, 128))
+    a = _Tensor((1, 2048, 32))
+    assert gd.gated_delta_update(q, q, v, a, object(), object(), object()) == (
+        "nax_y",
+        "nax_state",
+    )
+    assert nax_calls == [((1, 2048, 16, 128), (1, 2048, 32, 128), None)]
+
+
+def test_prefill_patch_auto_keeps_pipelined_below_nax_threshold(monkeypatch):
+    import omlx.custom_kernels.attention.gated_delta as kernels
+    import omlx.patches.qwen35_gdn_chunked as patch
+
+    gd, _ = _install_fake_qwen35(monkeypatch)
+    monkeypatch.setattr(patch.mx.metal, "is_available", lambda: True)
+    monkeypatch.delenv("OMLX_GDN_PREFILL_IMPL", raising=False)
+    monkeypatch.delenv("OMLX_GDN_NAX_MIN_T", raising=False)
+
+    monkeypatch.setattr(
+        patch.mx.fast,
+        "gated_delta_update",
+        lambda *args, **kwargs: pytest.fail("NAX should not run for T<2048 in auto mode"),
+        raising=False,
+    )
+    pipe_calls = []
+    monkeypatch.setattr(
+        kernels,
+        "gated_delta_pipelined",
+        lambda *args: pipe_calls.append(args[0].shape) or ("pipe_y", "pipe_state"),
+    )
+
+    assert patch.apply_qwen35_gdn_prefill_patch() is True
+    q = _Tensor((1, 1024, 16, 128))
+    v = _Tensor((1, 1024, 32, 128))
+    a = _Tensor((1, 1024, 32))
+    assert gd.gated_delta_update(q, q, v, a, object(), object(), object()) == (
+        "pipe_y",
+        "pipe_state",
+    )
+    assert pipe_calls == [(1, 1024, 16, 128)]
+
+
+def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_and_env_override(
+    monkeypatch,
+):
+    import omlx.custom_kernels.attention.gated_delta as kernels
+    import omlx.patches.qwen35_gdn_chunked as patch
+
+    gd, _ = _install_fake_qwen35(monkeypatch)
+    monkeypatch.setattr(patch.mx.metal, "is_available", lambda: True)
+    monkeypatch.delenv("OMLX_GDN_PREFILL_IMPL", raising=False)
+    monkeypatch.delenv("OMLX_GDN_NAX_MIN_T", raising=False)
+
+    pipe_calls = []
+    monkeypatch.setattr(
+        kernels,
+        "gated_delta_pipelined",
+        lambda *args: pipe_calls.append(args[0].shape) or ("pipe_y", "pipe_state"),
+    )
+    monkeypatch.setattr(
+        patch.mx.fast,
+        "gated_delta_update",
+        lambda *args, **kwargs: pytest.fail("should have routed to pipelined fallback"),
+        raising=False,
+    )
+
+    assert patch.apply_qwen35_gdn_prefill_patch() is True
+
+    # 1. Unsupported head layout (8, 16) at T=4096
+    q_bad_h = _Tensor((1, 4096, 8, 128))
+    v_bad_h = _Tensor((1, 4096, 16, 128))
+    assert gd.gated_delta_update(
+        q_bad_h, q_bad_h, v_bad_h, _Tensor((1, 4096, 16)), None, None, None
+    ) == ("pipe_y", "pipe_state")
+
+    # 2. float32 dtype at T=4096 with supported heads
+    q_f32 = _Tensor((1, 4096, 16, 128))
+    q_f32.dtype = mx.float32
+    v_f32 = _Tensor((1, 4096, 32, 128))
+    v_f32.dtype = mx.float32
+    assert gd.gated_delta_update(
+        q_f32, q_f32, v_f32, _Tensor((1, 4096, 32)), None, None, None
+    ) == ("pipe_y", "pipe_state")
+
+    # 3. Missing mx.fast.gated_delta_update attribute (e.g. MLX 0.32.5)
+    monkeypatch.delattr(patch.mx.fast, "gated_delta_update", raising=False)
+    q_ok = _Tensor((1, 4096, 16, 128))
+    v_ok = _Tensor((1, 4096, 32, 128))
+    assert gd.gated_delta_update(
+        q_ok, q_ok, v_ok, _Tensor((1, 4096, 32)), None, None, None
+    ) == ("pipe_y", "pipe_state")
+
+    # 4. Explicit OMLX_GDN_PREFILL_IMPL=pipelined override even when API is present
+    monkeypatch.setattr(patch, "_PATCHED", False)
+    monkeypatch.setattr(
+        patch.mx.fast,
+        "gated_delta_update",
+        lambda *args, **kwargs: pytest.fail("env override should force pipelined"),
+        raising=False,
+    )
+    monkeypatch.setenv("OMLX_GDN_PREFILL_IMPL", "pipelined")
+    assert patch.apply_qwen35_gdn_prefill_patch() is True
+    assert gd.gated_delta_update(
+        q_ok, q_ok, v_ok, _Tensor((1, 4096, 32)), None, None, None
+    ) == ("pipe_y", "pipe_state")
+
+    assert len(pipe_calls) == 4
