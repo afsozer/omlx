@@ -20,6 +20,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -134,6 +135,72 @@ def context_bytes_per_row(config: dict, window: int | None = None) -> int:
     layers = int(config["num_hidden_layers"])
     per_token = 2 * (layers * 2 * kv_heads * head_dim + hidden + captures * hidden)
     return window * per_token
+
+
+def _quantize_draft_lm_head(
+    model: nn.Module, *, bits: int, group_size: int = 64
+) -> bool:
+    """Create a lower-bit draft-only copy of ``model.lm_head`` without mutating the target."""
+    head = getattr(model, "lm_head", None)
+    if head is None or bits not in (2, 3, 4):
+        return False
+    if isinstance(head, nn.QuantizedLinear):
+        src_bits = int(getattr(head, "bits", 0) or 0)
+        src_gs = int(getattr(head, "group_size", 64) or 64)
+        if src_bits <= bits or getattr(head, "mode", "affine") != "affine":
+            return False
+        if head.get("biases") is None:
+            return False
+        n_rows = int(head.weight.shape[0])
+        in_dim = int(head.scales.shape[1]) * src_gs
+        if in_dim % group_size != 0:
+            return False
+        # Requantize in horizontal chunks to bound temporary BF16 peak (~256 MB).
+        chunk = 65536
+        ws, ss, bs = [], [], []
+        for s in range(0, n_rows, chunk):
+            e = min(s + chunk, n_rows)
+            w_bf = mx.dequantize(
+                head.weight[s:e],
+                head.scales[s:e],
+                head.biases[s:e],
+                group_size=src_gs,
+                bits=src_bits,
+            ).astype(mx.bfloat16)
+            qw, qs, qb = mx.quantize(w_bf, group_size=group_size, bits=bits)
+            mx.eval(qw, qs, qb)
+            ws.append(qw)
+            ss.append(qs)
+            bs.append(qb)
+        new_head = nn.QuantizedLinear(
+            in_dim,
+            n_rows,
+            bias=("bias" in head),
+            group_size=group_size,
+            bits=bits,
+        )
+        new_head.weight = mx.concatenate(ws, axis=0)
+        new_head.scales = mx.concatenate(ss, axis=0)
+        new_head.biases = mx.concatenate(bs, axis=0)
+        if "bias" in head:
+            new_head.bias = head.bias
+        mx.eval(new_head.weight, new_head.scales, new_head.biases)
+        model.lm_head = new_head
+        mx.clear_cache()
+        mb = (
+            new_head.weight.nbytes
+            + new_head.scales.nbytes
+            + new_head.biases.nbytes
+        ) / (1024 * 1024)
+        logger.info(
+            "DFlash draft-only lm_head requantized: %d-bit -> %d-bit g%d (%.1f MB, target unchanged)",
+            src_bits,
+            bits,
+            group_size,
+            mb,
+        )
+        return True
+    return False
 
 
 def quantize_drafter(model: nn.Module, *, bits: int, group_size: int) -> int:
@@ -338,6 +405,12 @@ def load_dflash_drafter(
     language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
+    if quant_enabled:
+        draft_head_bits = int(os.environ.get("OMLX_DFLASH_LM_HEAD_BITS", "4"))
+        if draft_head_bits > 0:
+            _quantize_draft_lm_head(
+                model, bits=draft_head_bits, group_size=quant_group_size
+            )
     block = resolve_block_size(
         model,
         block_size,

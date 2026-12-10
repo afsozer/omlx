@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import threading
 from collections.abc import Callable
 
@@ -35,6 +36,8 @@ _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
+_NAX_QSA_Q4_DISABLED = False
+_NAX_QSA_Q4_PROVEN = False
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1765,42 +1768,97 @@ def _native_sparse_gqa_attention(
 
 def _nax_sparse_gqa_attention(
     queries: mx.array,
-    keys: mx.array,
-    values: mx.array,
+    keys: mx.array | tuple[mx.array, mx.array, mx.array],
+    values: mx.array | tuple[mx.array, mx.array, mx.array],
     selected_blocks: mx.array,
     *,
     q_offset: int,
+    kv_group_size: int | None = None,
+    kv_bits: int | None = None,
 ) -> mx.array | None:
     """Tensor-unit QSA (one query per threadgroup over its own blocks), or None.
 
-    Same contract and geometry as :func:`_native_sparse_gqa_attention`
-    (bf16 only); a compile or dispatch failure disables it for the process.
+    Supports both bf16 K/V and direct in-register affine-4 packed K/V tuples;
+    a compile or dispatch failure disables that path for the process.
     """
 
     global _NAX_QSA_MAIN_DISABLED, _NAX_QSA_MAIN_PROVEN
-    if _NAX_QSA_MAIN_DISABLED:
-        return None
+    global _NAX_QSA_Q4_DISABLED, _NAX_QSA_Q4_PROVEN
     if (
         queries.ndim != 4
         or queries.shape[0] != 1
         or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
         or queries.shape[-1] != 256
-        or not isinstance(keys, mx.array)
+        or queries.dtype != mx.bfloat16
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+    ):
+        return None
+    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
+        return None
+
+    if _is_quantized_kv(keys):
+        if (
+            _NAX_QSA_Q4_DISABLED
+            or os.environ.get("OMLX_QSA_NAX_Q4", "1") == "0"
+            or not _is_quantized_kv(values)
+            or kv_bits != 4
+            or kv_group_size not in (32, 64)
+        ):
+            return None
+        kw, ks, kb = keys
+        vw, vs, vb = values
+        groups = 256 // kv_group_size
+        if (
+            kw.ndim != 4
+            or kw.shape[0] != 1
+            or kw.shape[1] != 2
+            or kw.shape[3] != 32
+            or kw.dtype != mx.uint32
+            or vw.shape != kw.shape
+            or vw.dtype != mx.uint32
+            or ks.shape != (1, 2, kw.shape[2], groups)
+            or kb.shape != ks.shape
+            or vs.shape != ks.shape
+            or vb.shape != ks.shape
+            or ks.dtype not in (mx.bfloat16, mx.float16)
+            or kb.dtype != ks.dtype
+            or vs.dtype != ks.dtype
+            or vb.dtype != ks.dtype
+            or q_offset + queries.shape[2] > kw.shape[2]
+        ):
+            return None
+        try:
+            output = qsa_nax.sparse_gqa_attention_q4(
+                queries,
+                (kw, ks, kb),
+                (vw, vs, vb),
+                selected_blocks,
+                q_offset=q_offset,
+                group_size=kv_group_size,
+            )
+            if not _NAX_QSA_Q4_PROVEN:
+                mx.eval(output)
+                _NAX_QSA_Q4_PROVEN = True
+            return output
+        except Exception:
+            _NAX_QSA_Q4_DISABLED = True
+            return None
+
+    if _NAX_QSA_MAIN_DISABLED:
+        return None
+    if (
+        not isinstance(keys, mx.array)
         or keys.ndim != 4
         or values.shape != keys.shape
         or keys.shape[0] != 1
         or keys.shape[1] != 2
         or keys.shape[-1] != 256
-        or queries.dtype != mx.bfloat16
         or keys.dtype != mx.bfloat16
         or values.dtype != mx.bfloat16
-        or selected_blocks.ndim != 3
-        or selected_blocks.shape != (1, queries.shape[2], 512)
-        or q_offset < 0
         or q_offset + queries.shape[2] > keys.shape[2]
     ):
-        return None
-    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
         return None
     try:
         output = qsa_nax.sparse_gqa_attention(
@@ -2048,13 +2106,14 @@ def contiguous_causal_gathered_qsa(
         raise ValueError("QSA index queries do not match the current prompt")
     if index_queries.shape[-1] != indexer_head_dim:
         raise ValueError("QSA index queries have the wrong head dimension")
-    if index_keys.shape != (batch, key_tokens, indexer_head_dim):
-        raise ValueError("QSA raw index keys do not match cached K/V")
-    if (
-        index_position_ids.ndim not in {2, 3}
-        or index_position_ids.shape[-1] != key_tokens
-    ):
-        raise ValueError("QSA index positions do not match cached K/V")
+    if pooled_index_keys is None:
+        if index_keys.shape != (batch, key_tokens, indexer_head_dim):
+            raise ValueError("QSA raw index keys do not match cached K/V")
+        if (
+            index_position_ids.ndim not in {2, 3}
+            or index_position_ids.shape[-1] != key_tokens
+        ):
+            raise ValueError("QSA index positions do not match cached K/V")
     if compress_ratio <= 0 or token_budget <= 0 or token_budget % compress_ratio:
         raise ValueError("QSA token budget must contain complete micro-blocks")
     if num_query_heads % num_key_value_heads:
@@ -2104,12 +2163,26 @@ def contiguous_causal_gathered_qsa(
             raise ValueError("QSA pooled index-key cache has the wrong shape")
         pooled = None
 
-    # Dequantize one layer once when native/NAX sparse GQA can consume it directly,
-    # keeping all layers packed without materializing per-query gathered K/V tensors.
-    # Above 16K keys, full-history BF16 dequant per prefill chunk becomes O(N^2)
-    # (~18 GB/chunk at 256K) and spikes Metal heap; stay on bounded packed gather.
+    nax_q4_ready = (
+        quantized_kv
+        and not _NAX_QSA_Q4_DISABLED
+        and os.environ.get("OMLX_QSA_NAX_Q4", "1") != "0"
+        and kv_bits == 4
+        and kv_group_size in (32, 64)
+        and queries.dtype == mx.bfloat16
+        and queries.shape[0] == 1
+        and queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+        and head_dim == 256
+        and num_key_value_heads == 2
+        and min(max_blocks, block_budget) == 512
+        and query_tokens >= _NATIVE_MAIN_MIN_ROWS
+        and qsa_nax.nax_available()
+    )
+    # When direct in-register affine-4 NAX is active, skip whole-layer BF16 KV
+    # dequantization completely across the entire 2K..256K range (0 GB temp KV).
     if (
         quantized_kv
+        and not nax_q4_ready
         and use_native_sparse
         and key_tokens <= 16384
         and min(max_blocks, block_budget) == 512
@@ -2126,7 +2199,7 @@ def contiguous_causal_gathered_qsa(
             bits=kv_bits,
         ).astype(queries.dtype)
         quantized_kv = False
-    elif quantized_kv and key_tokens > 16384:
+    elif quantized_kv and not nax_q4_ready and key_tokens > 16384:
         # Stay strictly below _TOKEN_MAJOR_MIN_QUERIES (32) so 16K..128K
         # prefill never triggers 1,088 full-cache affine4 transposes/chunk.
         query_chunk = min(query_chunk, 16)
@@ -2212,6 +2285,8 @@ def contiguous_causal_gathered_qsa(
                 values,
                 selected_block_rows,
                 q_offset=query_start + start,
+                kv_group_size=kv_group_size,
+                kv_bits=kv_bits,
             )
             if nax_output is not None:
                 outputs.append(nax_output)

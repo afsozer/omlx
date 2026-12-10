@@ -1625,12 +1625,68 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
 
     @staticmethod
     def _validate_serialized_state(elements: tuple[Any, ...]) -> int:
-        """Validate one complete, serialized QSA cache state."""
-        if len(elements) != 4:
+        """Validate one complete, serialized QSA cache state.
+
+        Supports three wire shapes:
+        - 3-tuple compact pooled: ``(keys, values, pooled_index_keys)`` where
+          ``keys.shape[2] == pooled_index_keys.shape[1] * 4`` (4.2x smaller SSD
+          indexer payload).
+        - 5-tuple compact pooled + remainder tail:
+          ``(keys, values, pooled_index_keys, tail_keys, tail_position_ids)``.
+        - 4-tuple legacy raw: ``(keys, values, index_keys, index_position_ids)``.
+        """
+        n_el = len(elements)
+        if n_el not in (3, 4, 5):
             raise ValueError(
-                "Serialized QSA cache state requires keys, values, index keys, "
-                "and index positions"
+                "Serialized QSA cache state requires 3 (pooled), 4 (raw), or 5 "
+                f"(pooled+tail) elements, got {n_el}"
             )
+
+        if n_el == 3:
+            keys, values, pooled = elements
+            present = tuple(element is not None for element in elements)
+            if not any(present):
+                return 0
+            if not all(present):
+                raise ValueError(
+                    "Non-empty pooled QSA cache blocks require keys, values, and pooled_index_keys"
+                )
+            shapes = tuple(getattr(element, "shape", None) for element in elements)
+            if any(shape is None for shape in shapes):
+                raise ValueError("Serialized pooled QSA cache state must contain tensors")
+            if len(shapes[0]) != 4 or len(shapes[1]) != 4 or len(shapes[2]) != 3:
+                raise ValueError(
+                    f"Pooled QSA state requires 4-D K/V and 3-D pooled keys, got {shapes}"
+                )
+            if len({int(shapes[0][0]), int(shapes[1][0]), int(shapes[2][0])}) != 1:
+                raise ValueError(f"Pooled QSA batch mismatch: {shapes}")
+            seq_len = int(shapes[0][2])
+            if int(shapes[1][2]) != seq_len or seq_len != int(shapes[2][1]) * 4:
+                raise ValueError(
+                    f"Pooled QSA length mismatch: kv={seq_len}, pooled_blocks={shapes[2][1]}"
+                )
+            return seq_len
+
+        if n_el == 5:
+            keys, values, pooled, tail_keys, tail_pos = elements
+            if keys is None and values is None and pooled is None:
+                return 0
+            if any(x is None for x in (keys, values, pooled, tail_keys, tail_pos)):
+                raise ValueError("Non-empty 5-tuple QSA state requires all 5 tensors")
+            seq_len = int(keys.shape[2])
+            pooled_toks = int(pooled.shape[1]) * 4
+            rem = seq_len - pooled_toks
+            if (
+                int(values.shape[2]) != seq_len
+                or rem < 0
+                or int(tail_keys.shape[1]) < rem
+                or int(tail_pos.shape[2]) != int(tail_keys.shape[1])
+            ):
+                raise ValueError(
+                    f"5-tuple pooled+tail QSA length mismatch: kv={seq_len}, "
+                    f"pooled={pooled.shape[1]}*4, tail={tail_keys.shape[1]}"
+                )
+            return seq_len
 
         keys, values, index_keys, position_ids = elements
         present = tuple(element is not None for element in elements)
@@ -1684,32 +1740,106 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
     def get_state_seq_len_from_tuple(self, state_tuple: tuple[Any, ...]) -> int:
         return self._validate_serialized_state(tuple(state_tuple))
 
-    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values, index_keys, position_ids = cache_obj.state
-        elements = (
+    @staticmethod
+    def _serialize_indexer_elements(
+        keys: Any, values: Any, cache_obj: Any
+    ) -> tuple[Any, ...]:
+        pooled = getattr(cache_obj, "_pooled_index_keys", None)
+        pooled_off = int(getattr(cache_obj, "_pooled_index_offset", 0) or 0)
+        pooled_ratio = getattr(cache_obj, "_pooled_index_ratio", None)
+        offset = int(getattr(cache_obj, "offset", 0) or 0)
+        if (
+            keys is not None
+            and pooled is not None
+            and pooled_ratio == 4
+            and pooled_off == offset // 4
+            and offset >= 4
+        ):
+            pooled_slice = pooled[:, :pooled_off]
+            rem = offset - pooled_off * 4
+            rk = cache_obj.index_keys
+            rp = cache_obj.index_position_ids
+            if rk is not None and rp is not None and int(rk.shape[1]) > 0:
+                # Carry the compact raw rollback tail (~32..256 toks) so non-4-aligned
+                # partial boundary tail slices (e.g. [45056:46333]) can extract their
+                # exact 1..3 remainder tokens, while all full 4-aligned APC blocks emit
+                # the compact 3-tuple (keys, values, pooled_index_keys).
+                return (keys, values, pooled_slice, rk, _serialize_qsa_positions(rp))
+            if rem == 0:
+                return (keys, values, pooled_slice)
+        return (
             keys,
             values,
-            index_keys,
-            _serialize_qsa_positions(position_ids),
+            cache_obj.index_keys,
+            _serialize_qsa_positions(cache_obj.index_position_ids),
         )
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        keys, values, _, _ = cache_obj.state
+        elements = self._serialize_indexer_elements(keys, values, cache_obj)
         self._validate_serialized_state(elements)
         return elements
 
     def extract_state(self, cache_obj: Any) -> dict[str, Any]:
         elements = self.serialize_state(cache_obj)
-        return {
+        out: dict[str, Any] = {
             "keys": elements[0],
             "values": elements[1],
-            "index_keys": elements[2],
-            "index_position_ids": elements[3],
             "states": elements,
             "offset": getattr(cache_obj, "offset", 0),
             "cache_type": self.cache_type.value,
         }
+        if len(elements) == 4:
+            out["index_keys"] = elements[2]
+            out["index_position_ids"] = elements[3]
+        else:
+            out["pooled_index_keys"] = elements[2]
+        return out
 
     def get_seq_len(self, state: dict[str, Any]) -> int:
         keys = state.get("keys")
         return int(keys.shape[2]) if keys is not None else 0
+
+    def slice_state_tuple(
+        self,
+        elements: tuple[Any, ...],
+        start_idx: int,
+        actual_end: int,
+    ) -> tuple[Any, ...]:
+        n_el = len(elements)
+        if n_el in (3, 5):
+            keys, values, pooled = elements[0], elements[1], elements[2]
+            k_sl = keys[:, :, start_idx:actual_end, :]
+            v_sl = values[:, :, start_idx:actual_end, :]
+            if start_idx % 4 == 0 and actual_end % 4 == 0:
+                return (k_sl, v_sl, pooled[:, start_idx // 4 : actual_end // 4, :])
+            if n_el == 5 and start_idx % 4 == 0:
+                aligned_end = (actual_end // 4) * 4
+                rem = actual_end - aligned_end
+                tail_k, tail_p = elements[3], elements[4]
+                tail_base = int(keys.shape[2]) - int(tail_k.shape[1])
+                if aligned_end >= tail_base:
+                    ls = aligned_end - tail_base
+                    le = actual_end - tail_base
+                    return (
+                        k_sl,
+                        v_sl,
+                        pooled[:, start_idx // 4 : aligned_end // 4, :],
+                        tail_k[:, ls:le, :],
+                        tail_p[:, :, ls:le],
+                    )
+            raise ValueError(
+                f"Pooled QSA block slice [{start_idx}:{actual_end}] must be 4-token aligned"
+            )
+        sliced = []
+        for info, element in zip(self.get_state_axis_info(), elements):
+            if element is None:
+                sliced.append(None)
+                continue
+            slices = [slice(None)] * element.ndim
+            slices[info.sequence_axis] = slice(start_idx, actual_end)
+            sliced.append(element[tuple(slices)])
+        return tuple(sliced)
 
     def slice_state(
         self,
@@ -1724,32 +1854,31 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
             elements = tuple(
                 state.get(info.name) for info in self.get_state_axis_info()
             )
-        seq_len = self.get_state_seq_len_from_tuple(tuple(elements))
+        elements = tuple(elements)
+        seq_len = self.get_state_seq_len_from_tuple(elements)
         actual_end = min(end_idx, seq_len)
         if seq_len <= 0 or start_idx >= actual_end:
             return None
-        sliced = []
-        for info, element in zip(self.get_state_axis_info(), elements):
-            if element is None:
-                sliced.append(None)
-                continue
-            slices = [slice(None)] * element.ndim
-            slices[info.sequence_axis] = slice(start_idx, actual_end)
-            sliced.append(element[tuple(slices)])
-        return {
-            **{
-                info.name: value
-                for info, value in zip(self.get_state_axis_info(), sliced)
-            },
-            "states": tuple(sliced),
+        sliced = self.slice_state_tuple(elements, start_idx, actual_end)
+        out: dict[str, Any] = {
+            "keys": sliced[0],
+            "values": sliced[1],
+            "states": sliced,
             "cache_type": self.cache_type.value,
         }
+        if len(sliced) == 4:
+            out["index_keys"] = sliced[2]
+            out["index_position_ids"] = sliced[3]
+        else:
+            out["pooled_index_keys"] = sliced[2]
+        return out
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         if not HAS_MLX or not states:
             return {}
-        grouped: list[list[Any]] = [[] for _ in self.get_state_axis_info()]
+        parsed = []
         state_lengths = []
+        arities = set()
         for state in states:
             elements = state.get("states")
             if elements is None:
@@ -1758,15 +1887,45 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
                 )
             elements = tuple(elements)
             state_lengths.append(self._validate_serialized_state(elements))
-            for index, element in enumerate(elements):
-                if element is not None:
-                    grouped[index].append(element)
+            arities.add(len(elements))
+            parsed.append(elements)
         if any(length == 0 for length in state_lengths) and any(
             length > 0 for length in state_lengths
         ):
             raise ValueError(
                 "Non-empty QSA prefix chains cannot contain empty cache blocks"
             )
+        if arities == {3} or (
+            arities <= {3, 5}
+            and len(parsed[-1]) == 5
+            and all(len(e) == 3 for e in parsed[:-1])
+        ):
+            ks = [e[0] for e in parsed if e[0] is not None]
+            vs = [e[1] for e in parsed if e[1] is not None]
+            ps = [e[2] for e in parsed if e[2] is not None]
+            ck = mx.concatenate(ks, axis=2) if ks else None
+            cv = mx.concatenate(vs, axis=2) if vs else None
+            cp = mx.concatenate(ps, axis=1) if ps else None
+            if len(parsed[-1]) == 5:
+                st_tuple: tuple[Any, ...] = (ck, cv, cp, parsed[-1][3], parsed[-1][4])
+            else:
+                st_tuple = (ck, cv, cp)
+            return {
+                "keys": ck,
+                "values": cv,
+                "pooled_index_keys": cp,
+                "states": st_tuple,
+                "cache_type": self.cache_type.value,
+            }
+        if arities != {4}:
+            raise ValueError(
+                f"Cannot concatenate mixed or non-block QSA cache arities: {sorted(arities)}"
+            )
+        grouped: list[list[Any]] = [[] for _ in self.get_state_axis_info()]
+        for elements in parsed:
+            for index, element in enumerate(elements):
+                if element is not None:
+                    grouped[index].append(element)
         concatenated = []
         for info, elements in zip(self.get_state_axis_info(), grouped):
             if info.name == "index_position_ids":
@@ -1801,9 +1960,36 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
             return None
 
         elements = tuple(elements)
-        self._validate_serialized_state(elements)
-        keys, values, index_keys, position_ids = elements
+        seq_len = self._validate_serialized_state(elements)
         cache = QSAKVCache()
+        if len(elements) == 3:
+            keys, values, pooled = elements
+            cache.keys = keys
+            cache.values = values
+            cache.offset = seq_len
+            cache._geometric_capacity_managed = False
+            if pooled is not None:
+                cache._restore_pooled_indexer_state(pooled, offset=seq_len, ratio=4)
+            return cache
+        if len(elements) == 5:
+            keys, values, pooled, tail_k, tail_p = elements
+            cache.keys = keys
+            cache.values = values
+            cache.offset = seq_len
+            cache._geometric_capacity_managed = False
+            if pooled is not None:
+                rem = seq_len - int(pooled.shape[1]) * 4
+                tk = tail_k[:, -rem:, :] if rem > 0 else None
+                tp = _deserialize_qsa_positions(tail_p[:, :, -rem:]) if rem > 0 else None
+                cache._restore_pooled_indexer_state(
+                    pooled,
+                    offset=seq_len,
+                    ratio=4,
+                    tail_keys=tk,
+                    tail_positions=tp,
+                )
+            return cache
+        keys, values, index_keys, position_ids = elements
         cache.state = (
             keys,
             values,
@@ -1834,12 +2020,7 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
 
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
         keys, values = cache_obj.dequantize_for_apc()
-        elements = (
-            keys,
-            values,
-            cache_obj.index_keys,
-            _serialize_qsa_positions(cache_obj.index_position_ids),
-        )
+        elements = self._serialize_indexer_elements(keys, values, cache_obj)
         self._validate_serialized_state(elements)
         return elements
 

@@ -2652,30 +2652,40 @@ class BlockAwarePrefixCache(CacheManager):
                         if seq_len <= 0 or start_idx >= actual_end:
                             continue
 
-                        sliced_elements = []
-                        for info, elem in zip(axis_info, state):
-                            if elem is None:
-                                sliced_elements.append(None)
-                                continue
-                            if (
-                                info.sliceable
-                                and info.sequence_axis is not None
-                                and hasattr(elem, "shape")
-                                and info.sequence_axis < len(elem.shape)
-                            ):
-                                slices = [slice(None)] * len(elem.shape)
-                                slices[info.sequence_axis] = slice(
-                                    start_idx, actual_end
+                        if hasattr(handler, "slice_state_tuple"):
+                            sliced_elements = [
+                                self._clone_tensor(elem)
+                                if hasattr(elem, "shape")
+                                else elem
+                                for elem in handler.slice_state_tuple(
+                                    tuple(state), start_idx, actual_end
                                 )
-                                sliced_elements.append(
-                                    self._clone_tensor(elem[tuple(slices)])
-                                )
-                            else:
-                                sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
-                                    else elem
-                                )
+                            ]
+                        else:
+                            sliced_elements = []
+                            for info, elem in zip(axis_info, state):
+                                if elem is None:
+                                    sliced_elements.append(None)
+                                    continue
+                                if (
+                                    info.sliceable
+                                    and info.sequence_axis is not None
+                                    and hasattr(elem, "shape")
+                                    and info.sequence_axis < len(elem.shape)
+                                ):
+                                    slices = [slice(None)] * len(elem.shape)
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx, actual_end
+                                    )
+                                    sliced_elements.append(
+                                        self._clone_tensor(elem[tuple(slices)])
+                                    )
+                                else:
+                                    sliced_elements.append(
+                                        self._clone_tensor(elem)
+                                        if hasattr(elem, "shape")
+                                        else elem
+                                    )
                         block_slices.append(
                             ("__nstate__", cache_type_name, sliced_elements)
                         )
