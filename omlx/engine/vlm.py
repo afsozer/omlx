@@ -4274,6 +4274,7 @@ class VLMBatchedEngine(BaseEngine):
             is_qwen4_exp_model_type(model_type)
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
+            and not getattr(self._vlm_model, "_lazy_vision", False)
         ):
             raise InvalidRequestError(
                 "This checkpoint is a text-only conversion and does not support "

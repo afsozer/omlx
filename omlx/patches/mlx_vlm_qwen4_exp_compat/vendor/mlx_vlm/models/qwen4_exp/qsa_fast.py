@@ -2106,9 +2106,12 @@ def contiguous_causal_gathered_qsa(
 
     # Dequantize one layer once when native/NAX sparse GQA can consume it directly,
     # keeping all layers packed without materializing per-query gathered K/V tensors.
+    # Above 16K keys, full-history BF16 dequant per prefill chunk becomes O(N^2)
+    # (~18 GB/chunk at 256K) and spikes Metal heap; stay on bounded packed gather.
     if (
         quantized_kv
         and use_native_sparse
+        and key_tokens <= 16384
         and min(max_blocks, block_budget) == 512
         and query_tokens >= _NATIVE_MAIN_MIN_ROWS
     ):
@@ -2123,6 +2126,8 @@ def contiguous_causal_gathered_qsa(
             bits=kv_bits,
         ).astype(queries.dtype)
         quantized_kv = False
+    elif quantized_kv and key_tokens > 16384:
+        query_chunk = min(query_chunk, 32)
 
     outputs: list[mx.array] = []
     groups = num_query_heads // num_key_value_heads

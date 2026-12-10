@@ -212,6 +212,10 @@ def get_ple_runtime_mode() -> str:
     return _PLE_RUNTIME_MODE
 
 
+def get_ple_runtime_model_path() -> Path | None:
+    return _PLE_RUNTIME_MODEL_PATH
+
+
 _LOOP_ADAPTER_PATH: Path | None = None
 _LOOP_CD_OMEGA_OVERRIDE: float | None = None
 _LOOP_CD_REF_OVERRIDE: str | None = None
@@ -348,6 +352,10 @@ class _QSAIndexerCache:
     @staticmethod
     def _growth_capacity(current: int, needed: int, step: int) -> int:
         stepped = ((needed + step - 1) // step) * step
+        # Cap geometric doubling at 16K tokens so 128K+1 does not trigger a
+        # 2.35 GB 2x allocation spike across 18 QSA indexer caches on 32 GB hosts.
+        if current >= 16384:
+            return stepped
         return max(stepped, 2 * current if current else step)
 
     def _next_capacity(
@@ -4227,10 +4235,15 @@ class DiskBackedShardedEmbedding(nn.Module):
         self._shard_specs: dict[
             int, tuple[str, str | None, str | None, int | None, int | None]
         ] = {}
+        self._packed_reader = None
+        self._packed_pending: dict[bytes, Any] = {}
 
         register_ple_resource(self, priority=1)
         model_path = Path(model_path)
         weight_map = _ple_weight_map(model_path)
+
+        if self._try_init_packed_reader(model_path, prefix, weight_map):
+            return
 
         def register_reader(key: str) -> _SafeTensorMMap:
             filename = weight_map[key]
@@ -4595,6 +4608,126 @@ class DiskBackedShardedEmbedding(nn.Module):
             raise IndexError("embedding index is outside the sharded vocabulary")
         return host
 
+    def _try_init_packed_reader(
+        self,
+        model_path: Path,
+        prefix: str,
+        weight_map: dict[str, str],
+    ) -> bool:
+        """Use F_NOCACHE 80B packed PLE reader when present and canary-verified."""
+        if os.environ.get("OMLX_PLE_PACKED", "1") == "0":
+            return False
+        if self.dims != 128 or not self.shard_sizes:
+            return False
+        packed_path = model_path / "ple_packed_80b.bin"
+        if not packed_path.is_file():
+            return False
+        total_rows = int(self.shard_offsets[-1])
+        try:
+            if packed_path.stat().st_size != total_rows * 80:
+                return False
+        except OSError:
+            return False
+        try:
+            from omlx.custom_kernels import ple_staging
+        except Exception:
+            return False
+        if not getattr(ple_staging, "AVAILABLE", False):
+            return False
+
+        # Verify 4 boundary rows directly via pread (no mmap!) before skipping safetensors mmaps.
+        runtime_prefix = prefix
+        if runtime_prefix.startswith("model.language_model."):
+            runtime_prefix = (
+                "language_model.model." + runtime_prefix[len("model.language_model.") :]
+            )
+        mlx_lm_prefix = prefix.replace("model.language_model.", "model.", 1)
+
+        def shard_base(shard_index: int) -> str | None:
+            for candidate in (
+                f"{prefix}.shard_{shard_index}",
+                f"{prefix}.shards.{shard_index}",
+                f"{runtime_prefix}.shard_{shard_index}",
+                f"{runtime_prefix}.shards.{shard_index}",
+                f"{mlx_lm_prefix}.{shard_index}",
+            ):
+                if f"{candidate}.weight" in weight_map:
+                    return candidate
+            return None
+
+        n_shards = len(self.shard_sizes)
+        probes = [
+            (0, 0),
+            (0, self.shard_sizes[0] - 1),
+            (n_shards // 2, self.shard_sizes[n_shards // 2] // 2),
+            (n_shards - 1, self.shard_sizes[-1] - 1),
+        ]
+        sf_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        sf_fds: dict[str, int] = {}
+        fd_packed = -1
+        try:
+            fd_packed = os.open(str(packed_path), os.O_RDONLY)
+            for sh_idx, local_row in probes:
+                base = shard_base(sh_idx)
+                if base is None:
+                    return False
+                parts = []
+                for suffix, expected_rb, expected_dt in (
+                    ("weight", 64, "U32"),
+                    ("scales", 8, "BF16"),
+                    ("biases", 8, "BF16"),
+                ):
+                    key = f"{base}.{suffix}"
+                    sf_name = weight_map.get(key)
+                    if sf_name is None:
+                        return False
+                    if sf_name not in sf_headers:
+                        fd_sf = os.open(str(model_path / sf_name), os.O_RDONLY)
+                        sf_fds[sf_name] = fd_sf
+                        hlen = int.from_bytes(os.pread(fd_sf, 8, 0), "little")
+                        hdr = json.loads(os.pread(fd_sf, hlen, 8))
+                        sf_headers[sf_name] = (8 + hlen, hdr)
+                    dstart, hdr = sf_headers[sf_name]
+                    ent = hdr[key]
+                    if ent.get("dtype") != expected_dt:
+                        return False
+                    s_off, e_off = ent["data_offsets"]
+                    rb = (e_off - s_off) // ent["shape"][0]
+                    if rb != expected_rb:
+                        return False
+                    parts.append(os.pread(sf_fds[sf_name], rb, dstart + s_off + local_row * rb))
+                gid = self.shard_offsets[sh_idx] + local_row
+                if os.pread(fd_packed, 80, gid * 80) != b"".join(parts):
+                    logger.warning(
+                        "Packed PLE canary mismatch at shard=%d row=%d; falling back to mmap",
+                        sh_idx,
+                        local_row,
+                    )
+                    return False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Packed PLE canary failed (%s); falling back to mmap", exc)
+            return False
+        finally:
+            if fd_packed >= 0:
+                os.close(fd_packed)
+            for fd_sf in sf_fds.values():
+                os.close(fd_sf)
+
+        cache_mb = int(os.environ.get("OMLX_PLE_CACHE_MB", "128"))
+        threads = int(os.environ.get("OMLX_PLE_THREADS", "8"))
+        self._packed_reader = ple_staging.Reader(
+            str(packed_path), total_rows, cache_mb=cache_mb, num_threads=threads
+        )
+        st = self._packed_reader.stats()
+        logger.info(
+            "Qwen4 packed 80B F_NOCACHE PLE active: %s (%d rows, cache=%.1f MiB, threads=%d, 0 mmap)",
+            packed_path.name,
+            total_rows,
+            st["cache_bytes"] / (1024 * 1024),
+            threads,
+        )
+        return True
+
     def prefetch(self, indices: mx.array) -> None:
         """Assemble a chunk's rows on the prefetch worker; a later call with the same indices consumes them."""
         host = self._host_indices(indices)
@@ -4602,6 +4735,15 @@ class DiskBackedShardedEmbedding(nn.Module):
             return
         with self._prefetch_lock:
             if self._prefetch_closed:
+                return
+            if self._packed_reader is not None:
+                host_c = np.ascontiguousarray(host, dtype=np.int64)
+                key = host_c.tobytes()
+                if key in self._packed_pending:
+                    return
+                while len(self._packed_pending) >= 2:
+                    self._packed_pending.pop(next(iter(self._packed_pending)))
+                self._packed_pending[key] = self._packed_reader.prefetch_async(host_c)
                 return
             plan = self._plan(host)
             if plan is None:
@@ -4645,6 +4787,19 @@ class DiskBackedShardedEmbedding(nn.Module):
     def _gather_owned(self, host, shape, small=False):
         if host.size == 0:
             return mx.zeros((*shape, self.dims), dtype=self.weight_scale.dtype)
+        if self._packed_reader is not None:
+            host_c = np.ascontiguousarray(host, dtype=np.int64)
+            out_shape = [*shape, self.dims]
+            job = self._packed_pending.pop(host_c.tobytes(), None)
+            if job is not None:
+                values = self._packed_reader.consume(job, out_shape)
+                self.last_prefetch_hit = True
+            else:
+                values = self._packed_reader.gather(host_c, out_shape)
+                self.last_prefetch_hit = False
+            self.rows_read = int(host_c.size)
+            self.last_uploads = 1
+            return values.astype(self.weight_scale.dtype) * self.weight_scale
         pending = self._pending.pop(host.tobytes(), None)
         if pending is not None:
             plan, buffers = pending[0], pending[1].result()
@@ -4728,6 +4883,10 @@ class DiskBackedShardedEmbedding(nn.Module):
             with _PLE_RESOURCE_LOCK:
                 self._prefetch_closed = True
                 self._pending.clear()
+                self._packed_pending.clear()
+                if self._packed_reader is not None:
+                    self._packed_reader.close()
+                    self._packed_reader = None
                 for reader in self._readers.values():
                     reader._close_resources()
                 self._readers.clear()
@@ -4741,6 +4900,25 @@ class DiskBackedShardedEmbedding(nn.Module):
                 # module resource lock while waiting for a worker or row read.
                 self._prefetch_executor.shutdown(wait=True, cancel_futures=True)
                 self._pending.clear()
+                self._packed_pending.clear()
+            if self._packed_reader is not None:
+                try:
+                    st = self._packed_reader.stats()
+                    hits = st.get("cache_hits", 0)
+                    tot = st.get("rows_total", 0)
+                    rate = (100.0 * hits / tot) if tot else 0.0
+                    logger.info(
+                        "Qwen4 packed 80B F_NOCACHE PLE stats: calls=%d rows=%d hit=%.1f%% preads=%d (%.2f MB)",
+                        st.get("calls", 0),
+                        tot,
+                        rate,
+                        st.get("pread_calls", 0),
+                        st.get("pread_bytes", 0) / (1024 * 1024),
+                    )
+                except Exception:
+                    pass
+                self._packed_reader.close()
+                self._packed_reader = None
             for reader in self._readers.values():
                 reader.close()
             self._readers.clear()
@@ -5906,6 +6084,7 @@ class Qwen4ExpModel(nn.Module):
         draft_capture: bool = False,
         captured_by_id: Optional[dict[int, Any]] = None,
         skip_first_draft_capture: bool = False,
+        dispatch_offset: int = 0,
     ):
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
@@ -5960,8 +6139,10 @@ class Qwen4ExpModel(nn.Module):
                 captured_by_id[phys_idx - 1] = attn_sink[0]
             if defer_write:
                 h, write = h[0], h[1:]
+            dispatch_idx = dispatch_offset + index
             if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                dispatch_idx < _EAGER_DISPATCH_WARMUP
+                or dispatch_idx % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(h, *(write or ()))
             if (
@@ -6154,6 +6335,7 @@ class Qwen4ExpModel(nn.Module):
             capture=core0_capture,
             draft_capture=draft_capture,
             captured_by_id=captured_by_id,
+            dispatch_offset=cs,
         )
         s0 = m_prev
         s_prev = m_prev
@@ -6224,9 +6406,10 @@ class Qwen4ExpModel(nn.Module):
                     captured_by_id[phys_idx - 1] = attn_sink[0]
                 if defer_write:
                     out, write = out[0], out[1:]
+                dispatch_idx = cs + p * n_core + index
                 if eager and (
-                    index < _EAGER_DISPATCH_WARMUP
-                    or index % _EAGER_DISPATCH_EVERY == 0
+                    dispatch_idx < _EAGER_DISPATCH_WARMUP
+                    or dispatch_idx % _EAGER_DISPATCH_EVERY == 0
                 ):
                     mx.async_eval(out, *(write or ()))
                 if (
@@ -6280,6 +6463,7 @@ class Qwen4ExpModel(nn.Module):
             capture=capture,
             draft_capture=draft_capture,
             captured_by_id=captured_by_id,
+            dispatch_offset=cs + T * n_core,
         )
 
         mixed = None

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
 
@@ -146,6 +147,19 @@ class DraftDepthController:
             self.EXIT_MARGIN = min(bg._STD_TAX_MAX, max(1.0, float(exit_margin)))
         self.stats = stats
         self.max_depth = max(1, min(int(max_depth), stats.positions))
+        env_min = int(os.environ.get("OMLX_DFLASH_MIN_DEPTH", "0") or 0)
+        self.min_depth = max(0, min(env_min, self.max_depth))
+        if self.min_depth >= 3 and self.max_depth >= 5:
+            # Discrete ladder (e.g. d=3,5,7 => b=4,6,8) converges fast without
+            # probing every intermediate width or dropping to d=0 (affine4 drift).
+            ladder = [d for d in (3, 5, 7) if self.min_depth <= d <= self.max_depth]
+            if self.max_depth not in ladder:
+                ladder.append(self.max_depth)
+            self._allowed_depths = tuple(sorted(set(ladder)))
+        elif self.min_depth > 0:
+            self._allowed_depths = tuple(range(self.min_depth, self.max_depth + 1))
+        else:
+            self._allowed_depths = tuple(range(1, self.max_depth + 1))
         self.rates = stats.acceptance
         self.started_ts = time.monotonic()
         self.cycles = 0
@@ -228,14 +242,18 @@ class DraftDepthController:
 
     def _probe_plan(self) -> list:
         table = self.table
-        unmeasured = [d for d in range(self.max_depth, 0, -1) if not table.samples.get(d)]
-        plain = table.samples.get(0, 0)
-        if unmeasured or not plain:
+        allowed = self._allowed_depths
+        allow_plain = self.min_depth == 0
+        unmeasured = [d for d in reversed(allowed) if not table.samples.get(d)]
+        plain = table.samples.get(0, 0) if allow_plain else 2
+        if unmeasured or (allow_plain and not plain):
             plan = unmeasured[:1] + [d for d in unmeasured for _ in range(2)]
-            return plan + [0] * (0 if plain >= 2 else 3 - plain)
+            return plan + ([0] * (0 if plain >= 2 else 3 - plain) if allow_plain else [])
         costs = table.costs
-        shallower = list(range(self.cur - 1, 0, -1))
-        candidates = shallower + [d for d in self._plausible() if d > self.cur or not d]
+        shallower = [d for d in reversed(allowed) if d < self.cur]
+        candidates = shallower + [
+            d for d in self._plausible() if d > self.cur or (allow_plain and not d)
+        ]
         stale = [
             d
             for d in candidates
@@ -250,16 +268,17 @@ class DraftDepthController:
 
     def _plausible(self) -> list:
         expected, costs = self._expected(), self._costs()
-        best = max(expected[d] / costs[d] for d in range(1, self.max_depth + 1))
+        allowed = self._allowed_depths
+        best = max(expected[d] / costs[d] for d in allowed)
         floor = [min(costs[1], costs[0]) if self.table.samples.get(0) else costs[1]]
         for d in range(2, self.max_depth + 1):
             floor.append(min(costs[d], max(costs[1:d])))
         hopes = {
             d: expected[d] / max(1e-6, floor[d - 1])
-            for d in range(1, self.max_depth + 1)
+            for d in allowed
         }
         depths = sorted((d for d in hopes if hopes[d] >= best), key=hopes.get, reverse=True)
-        return depths + [0]
+        return depths + ([0] if self.min_depth == 0 else [])
 
     def _measure(self, depth: int, ms: float) -> None:
         table = self.table
@@ -333,13 +352,13 @@ class DraftDepthController:
 
     def _best(self) -> int:
         scores = self._scores()
-        return max(range(1, self.max_depth + 1), key=scores.__getitem__)
+        return max(self._allowed_depths, key=scores.__getitem__)
 
     def _losing(self) -> bool:
-        if not self.table.samples.get(0):
+        if self.min_depth > 0 or not self.table.samples.get(0):
             return False
         scores = self._scores()
-        return max(scores[1:]) < scores[0] * self.EXIT_MARGIN
+        return max(scores[d] for d in self._allowed_depths) < scores[0] * self.EXIT_MARGIN
 
     def should_exit(self) -> bool:
         return (

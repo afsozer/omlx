@@ -1,8 +1,14 @@
+import fcntl
+import json
 import logging
+import os
 import re
+import time
+from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from omlx.patches.mlx_vlm_mtp.qwen38_fp8 import dequantize_fp8_weights
 
@@ -20,6 +26,7 @@ from .language import (
     get_loop_cd_overrides,
     get_mtp_runtime,
     get_ple_runtime_mode,
+    get_ple_runtime_model_path,
 )
 from .vision import VisionModel
 
@@ -194,17 +201,186 @@ def _from_mlx_lm_layout(model, weights):
     return renamed
 
 
+_VISION_KEY_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.visual.",
+    "language_model.model.visual.",
+)
+
+
+def _is_vision_weight_key(key: str) -> bool:
+    return any(key.startswith(p) for p in _VISION_KEY_PREFIXES)
+
+
+def _safetensors_dtype_to_mx(raw: bytes, dtype: str, shape: list[int]) -> mx.array:
+    if dtype == "BF16":
+        arr = np.frombuffer(raw, dtype="<u2").reshape(shape)
+        return mx.array(np.ascontiguousarray(arr)).view(mx.bfloat16)
+    if dtype == "F16":
+        arr = np.frombuffer(raw, dtype="<f2").reshape(shape)
+        return mx.array(np.ascontiguousarray(arr))
+    if dtype == "F32":
+        arr = np.frombuffer(raw, dtype="<f4").reshape(shape)
+        return mx.array(np.ascontiguousarray(arr))
+    if dtype == "F8_E4M3":
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(shape)
+        return mx.from_fp8(mx.array(np.ascontiguousarray(arr)), dtype=mx.bfloat16)
+    raise TypeError(f"Unsupported lazy vision safetensors dtype: {dtype}")
+
+
+class _LazyVisionDtypeStub:
+    """Minimal attribute chain so ``model.vision_tower.patch_embed.proj.weight.dtype``
+    resolves without loading the 893 MB vision tower into wired GPU memory."""
+
+    def __init__(self, dtype: mx.Dtype):
+        self.dtype = dtype
+
+
+class _LazyVisionProjStub:
+    def __init__(self, dtype: mx.Dtype):
+        self.weight = _LazyVisionDtypeStub(dtype)
+
+
+class _LazyVisionPatchStub:
+    def __init__(self, dtype: mx.Dtype):
+        self.proj = _LazyVisionProjStub(dtype)
+
+
+class _LazyVisionTower:
+    """On-demand F_NOCACHE vision_tower proxy: 0 MB idle wired RAM on 32 GB Macs."""
+
+    def __init__(self, vision_config, model_path: Path):
+        self._vision_config = vision_config
+        self._model_path = Path(model_path)
+        self.patch_embed = _LazyVisionPatchStub(mx.bfloat16)
+
+    def _load_vision_weights(self) -> list[tuple[str, mx.array]]:
+        index_path = self._model_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+            by_file: dict[str, list[str]] = {}
+            for k, fname in weight_map.items():
+                if _is_vision_weight_key(k):
+                    by_file.setdefault(fname, []).append(k)
+        else:
+            single = self._model_path / "model.safetensors"
+            by_file = {single.name: []}
+
+        weights: dict[str, mx.array] = {}
+        nocache = getattr(fcntl, "F_NOCACHE", None)
+        for fname, keys in by_file.items():
+            fpath = self._model_path / fname
+            fd = os.open(str(fpath), os.O_RDONLY)
+            try:
+                if nocache is not None:
+                    try:
+                        fcntl.fcntl(fd, nocache, 1)
+                    except OSError:
+                        pass
+                hlen = int.from_bytes(os.pread(fd, 8, 0), "little")
+                hdr = json.loads(os.pread(fd, hlen, 8))
+                dstart = 8 + hlen
+                target_keys = keys or [
+                    k for k in hdr if k != "__metadata__" and _is_vision_weight_key(k)
+                ]
+                for k in target_keys:
+                    ent = hdr[k]
+                    s_off, e_off = ent["data_offsets"]
+                    nbytes = e_off - s_off
+                    chunks = []
+                    off = dstart + s_off
+                    rem = nbytes
+                    while rem > 0:
+                        part = os.pread(fd, min(rem, 16 * 1024 * 1024), off)
+                        if not part:
+                            raise OSError(f"Short read for vision tensor {k}")
+                        chunks.append(part)
+                        off += len(part)
+                        rem -= len(part)
+                    raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                    norm_key = k
+                    if norm_key.startswith("model.vision_tower."):
+                        norm_key = "vision_tower." + norm_key[len("model.vision_tower.") :]
+                    elif norm_key.startswith("model.visual."):
+                        norm_key = "vision_tower." + norm_key[len("model.visual.") :]
+                    elif norm_key.startswith("language_model.model.visual."):
+                        norm_key = "vision_tower." + norm_key[len("language_model.model.visual.") :]
+                    norm_key = sanitize_key(norm_key)
+                    if norm_key.startswith("vision_tower."):
+                        norm_key = norm_key[len("vision_tower.") :]
+                    arr = _safetensors_dtype_to_mx(raw, ent["dtype"], ent["shape"])
+                    if norm_key == "patch_embed.proj.weight" and arr.ndim == 5:
+                        vc = self._vision_config
+                        if arr.shape[1] == vc.in_channels and arr.shape[-1] != vc.in_channels:
+                            arr = arr.transpose(0, 2, 3, 4, 1)
+                    weights[norm_key] = arr
+            finally:
+                os.close(fd)
+        return list(weights.items())
+
+    def __call__(self, pixel_values: mx.array, grid_thw: mx.array):
+        t0 = time.perf_counter()
+        vt = VisionModel(self._vision_config)
+        vis_weights = self._load_vision_weights()
+        vt.load_weights(vis_weights, strict=True)
+        mx.eval(vt.parameters())
+        t_load = time.perf_counter()
+        out = vt(pixel_values, grid_thw)
+        if isinstance(out, tuple):
+            mx.eval(*[x for x in out if isinstance(x, mx.array)])
+        else:
+            mx.eval(out)
+        t_gpu = time.perf_counter()
+        del vt
+        del vis_weights
+        mx.clear_cache()
+        logger.info(
+            "Lazy F_NOCACHE ViT encoded image: load=%.0f ms gpu=%.0f ms (total=%.0f ms, 0 MB retained)",
+            (t_load - t0) * 1e3,
+            (t_gpu - t_load) * 1e3,
+            (t_gpu - t0) * 1e3,
+        )
+        return out
+
+
 class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
         self._renamed_module_paths = set()
-        if config.vision_config is not None:
+        ple_path = get_ple_runtime_model_path()
+        lazy_vis = (
+            config.vision_config is not None
+            and os.environ.get("OMLX_LAZY_VISION", "1") != "0"
+            and get_ple_runtime_mode() == "mmap"
+            and ple_path is not None
+        )
+        object.__setattr__(self, "_lazy_vision", lazy_vis)
+        if lazy_vis:
+            object.__setattr__(
+                self,
+                "_lazy_vision_proxy",
+                _LazyVisionTower(config.vision_config, ple_path),
+            )
+            logger.info(
+                "Qwen4-Exp lazy F_NOCACHE vision_tower active (0 MB idle wired RAM)"
+            )
+        elif config.vision_config is not None:
             self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         if get_mtp_runtime().enabled:
             self.mtp = Qwen4ExpMTPModule(config.text_config)
             self.language_model.bind_mtp_owner(self)
+
+    def __getattr__(self, key: str):
+        if key == "vision_tower":
+            try:
+                if object.__getattribute__(self, "_lazy_vision"):
+                    return object.__getattribute__(self, "_lazy_vision_proxy")
+            except AttributeError:
+                pass
+        return super().__getattr__(key)
 
     def quantization_path_aliases(self, path):
         if path not in self._renamed_module_paths:
@@ -228,6 +404,18 @@ class Model(Qwen3_5Model):
         ):
             for key in [key for key in weights if _NGRAM_STORAGE_RE.search(key)]:
                 weights.pop(key)
+        if getattr(self, "_lazy_vision", False) and not getattr(
+            self, "_omlx_preserve_qwen4_ple_for_quantization", False
+        ):
+            dropped_vis = 0
+            for key in [key for key in weights if _is_vision_weight_key(key)]:
+                weights.pop(key)
+                dropped_vis += 1
+            if dropped_vis:
+                logger.info(
+                    "Dropped %d vision_tower tensors at load for lazy F_NOCACHE ViT",
+                    dropped_vis,
+                )
         weights = dequantize_fp8_weights(weights, copy_weights=False)
         for layer_id in getattr(self.config.text_config, "ple_layer_ids", ()):
             source_scale_key = (

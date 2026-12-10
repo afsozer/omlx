@@ -42,7 +42,10 @@ _RPS = 4
 # many tiles every row gets its own threadgroups (rows of a tile are adjacent
 # in the grid and hit cache); wider outputs (the vocabulary head) share each
 # weight pass between rows, up to this many per-lane input values.
+# On base 10-core Apple Silicon (smaller SLC, ~100 TGs saturate GPU), sharing
+# weights across verify rows from 64 tiles (N>=512) avoids redundant DRAM reads.
 _SHARED_ROWS_MIN_TILES = 2048
+_SHARED_ROWS_MIN_TILES_WIDE = 64  # for rows >= 6 on <=16-core GPUs
 _ROW_VALUES_BUDGET = 32
 # Padding a partial row tile pays for large 8-bit weight streams. Smaller
 # matrices and 4/5/6-bit unpackers are faster with the existing divisor tile.
@@ -469,7 +472,8 @@ def _launch_geometry(
     bits: int, fast: bool, n: int, rows: int, k: int
 ) -> tuple[int, int]:
     """(rows per threadgroup, output columns per simdgroup) for one launch."""
-    if (n + 2 * _RPS - 1) // (2 * _RPS) < _SHARED_ROWS_MIN_TILES:
+    min_tiles = _SHARED_ROWS_MIN_TILES_WIDE if rows >= 6 else _SHARED_ROWS_MIN_TILES
+    if (n + 2 * _RPS - 1) // (2 * _RPS) < min_tiles:
         return 1, _RPS
     limit = _ROW_VALUES_BUDGET // _values_per_thread(bits, fast)
     rows_per_group = next(
