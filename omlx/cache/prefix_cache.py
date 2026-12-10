@@ -8,6 +8,7 @@ with SSD persistence. oMLX only supports paged SSD-based caching.
 
 import logging
 import math
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -1351,25 +1352,36 @@ class BlockAwarePrefixCache(CacheManager):
                     if split_gdn_layout and not self._has_split_gdn_checkpoint(
                         existing_block.block_hash, layer_cache_types
                     ):
-                        checkpoint_committed = self._commit_split_gdn_checkpoint(
-                            boundary_snapshots,
-                            global_end,
-                            existing_block.block_hash,
-                            layer_cache_types,
-                            layer_meta_states,
+                        gdn_stride = max(
+                            1,
+                            int(os.environ.get("OMLX_GDN_CHECKPOINT_STRIDE_BLOCKS", "4")),
                         )
-                        if not checkpoint_committed:
-                            logger.warning(
-                                "Stopping split-GDN prefix store for %s at %d "
-                                "tokens: deduplicated block has no recurrent "
-                                "checkpoint",
-                                request_id,
-                                global_start,
+                        optional_strided_gdn = (
+                            gdn_stride > 1
+                            and not is_last_block
+                            and not is_tail_terminal
+                            and not has_boundary_snapshot
+                        )
+                        if not optional_strided_gdn:
+                            checkpoint_committed = self._commit_split_gdn_checkpoint(
+                                boundary_snapshots,
+                                global_end,
+                                existing_block.block_hash,
+                                layer_cache_types,
+                                layer_meta_states,
                             )
-                            self.paged_cache.release_for_eviction(
-                                [existing_block.block_id]
-                            )
-                            break
+                            if not checkpoint_committed:
+                                logger.warning(
+                                    "Stopping split-GDN prefix store for %s at %d "
+                                    "tokens: deduplicated block has no recurrent "
+                                    "checkpoint",
+                                    request_id,
+                                    global_start,
+                                )
+                                self.paged_cache.release_for_eviction(
+                                    [existing_block.block_id]
+                                )
+                                break
                     # Dedup'd blocks are never rewritten, so a block first
                     # stored without snapshot coverage keeps placeholder
                     # non-sliceable payloads forever. When this store carries
@@ -1619,6 +1631,17 @@ class BlockAwarePrefixCache(CacheManager):
                     )
                     if saved:
                         if split_gdn_layout:
+                            gdn_stride = max(
+                                1,
+                                int(os.environ.get("OMLX_GDN_CHECKPOINT_STRIDE_BLOCKS", "4")),
+                            )
+                            optional_strided_gdn = (
+                                gdn_stride > 1
+                                and not is_last_block
+                                and not is_tail_terminal
+                                and not is_exact_split_block
+                                and not has_boundary_snapshot
+                            )
                             if is_exact_split_block:
                                 checkpoint_committed = (
                                     not is_exact_terminal
@@ -1631,6 +1654,8 @@ class BlockAwarePrefixCache(CacheManager):
                                         layer_meta_states,
                                     )
                                 )
+                            elif optional_strided_gdn:
+                                checkpoint_committed = True
                             else:
                                 checkpoint_committed = (
                                     self._commit_split_gdn_checkpoint(

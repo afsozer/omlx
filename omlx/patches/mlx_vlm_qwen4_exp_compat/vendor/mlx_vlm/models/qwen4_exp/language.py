@@ -969,13 +969,17 @@ class _BatchPooledBank:
 
     def join(self, other: Optional["_BatchPooledBank"], other_rows: int) -> "_BatchPooledBank":
         """This bank's rows followed by ``other``'s (or ``other_rows`` empty rows)."""
-        if other is not None and not (
-            other.ratio == self.ratio and other.tag is not None and self.tag is not None
-            and other.tag() is self.tag()
-        ):
-            other = None
+        joined_tag = self.tag
+        if other is not None:
+            if other.ratio != self.ratio:
+                other = None
+            elif self.tag is not None and other.tag is not None:
+                if other.tag() is not self.tag():
+                    other = None
+            elif joined_tag is None and other.tag is not None:
+                joined_tag = other.tag
         joined = _BatchPooledBank(len(self.blocks) + other_rows, self.ratio, None)
-        joined.tag = self.tag
+        joined.tag = joined_tag
         joined.blocks = self.blocks + (other.blocks if other else [0] * other_rows)
         joined.tokens = self.tokens + (other.tokens if other else [0] * other_rows)
         parts = [self.keys, None if other is None else other.keys]
@@ -1472,8 +1476,14 @@ class BatchQSAKVCache:
             self.index_offset = target
         # Left-padding to the join width keeps every row's content in place
         # relative to its first real token, so both sides' banks stay valid.
-        if self._pooled_bank is not None:
-            self._pooled_bank = self._pooled_bank.join(
+        if self._pooled_bank is not None or other._pooled_bank is not None:
+            base_bank = self._pooled_bank
+            if base_bank is None:
+                base_bank = _BatchPooledBank(
+                    int(left[0].shape[0]), other._pooled_bank.ratio, None
+                )
+                base_bank.tag = other._pooled_bank.tag
+            self._pooled_bank = base_bank.join(
                 other._pooled_bank, int(right[0].shape[0])
             )
 
@@ -5867,6 +5877,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if (
             getattr(self.ngram_embedding, "_packed_reader", None) is not None
             and os.environ.get("OMLX_PLE_L0_PREFETCH", "1") != "0"
+            and input_ids.ndim >= 2
+            and input_ids.shape[1] > 8
         ):
             tokens = np.asarray(input_ids).astype(np.int64)
             history = np.concatenate(

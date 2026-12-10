@@ -1202,6 +1202,8 @@ class ProcessMemoryEnforcer:
         if max_bytes <= 0:
             return 0
         used = self._hot_cache_used_bytes()
+        if used <= 0:
+            return 0
         return min(max_bytes, used + _HOT_CACHE_RESERVATION_SLACK_BYTES)
 
     def _scheduler_limit_bytes(
@@ -1257,8 +1259,12 @@ class ProcessMemoryEnforcer:
             return 0
         protected = self._active_hot_cache_block_hashes()
         releasable = getattr(self._hot_cache_budget(), "releasable_bytes", None)
-        if callable(releasable) and releasable(protected) < excess:
-            return 0
+        if callable(releasable):
+            avail = int(releasable(protected))
+            if avail <= 0:
+                return 0
+            if avail < excess:
+                excess = avail
         await asyncio.to_thread(self._release_hot_cache_blocks, excess, protected)
         released = max(0, before - self._hot_cache_reserved_bytes())
         if released > 0:

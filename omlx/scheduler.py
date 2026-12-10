@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import inspect
 import logging
+import os
 import threading
 import time
 from array import array
@@ -8997,11 +8998,31 @@ class Scheduler:
         next identical-prompt request rejected the cache and re-
         prefilled from scratch.
         """
+        snapshot_block_size = self._boundary_snapshot_block_size(request, total_tokens)
+        if self._gdn_split_active() and snapshot_block_size > 0:
+            stride = max(
+                1, int(os.environ.get("OMLX_GDN_CHECKPOINT_STRIDE_BLOCKS", "4"))
+            )
+            if stride > 1 and total_tokens % snapshot_block_size == 0:
+                block_idx = total_tokens // snapshot_block_size
+                prompt_len = len(getattr(request, "prompt_token_ids", ()) or ())
+                mandatory = {
+                    snapshot_block_size,
+                    (prompt_len // snapshot_block_size) * snapshot_block_size,
+                    (max(0, prompt_len - 1) // snapshot_block_size) * snapshot_block_size,
+                }
+                for attr in ("system_prefix_end", "generation_prompt_start"):
+                    val = getattr(request, attr, None)
+                    if isinstance(val, int) and val >= snapshot_block_size:
+                        mandatory.add(
+                            (val // snapshot_block_size) * snapshot_block_size
+                        )
+                if block_idx % stride != 0 and total_tokens not in mandatory:
+                    return
         snapshot_cache = [
             c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
             for c in prompt_cache
         ]
-        snapshot_block_size = self._boundary_snapshot_block_size(request, total_tokens)
         self._on_prefill_boundary_snapshot(
             request.request_id,
             snapshot_cache,

@@ -83,8 +83,8 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
 # Tests set _DECODE_SELECT_DISABLED to compare against the MLX ops.
 _DECODE_SELECT_DISABLED = False
 _DECODE_SELECT_THREADS = 1024
-# Keys held per thread; larger block banks keep the MLX ops.
-_DECODE_SELECT_MAX_PER_THREAD = 32
+# Keys held per thread (64-bit hits/ties bitmasks support up to 64 * 1024 = 65,536 blocks = 262,144 tokens).
+_DECODE_SELECT_MAX_PER_THREAD = 64
 _DECODE_SELECT_KERNELS: dict[str, object] = {}
 _DECODE_SELECT_VALIDATED: set[tuple] = set()
 # Failed template signatures and their errors. Register use grows with PER, so
@@ -282,16 +282,16 @@ _DECODE_SELECT_RADIX_CORE = r"""
     // Bit j of `hits`: block j * TG + tid is selected. Ties rank by block
     // index: chunk j holds blocks [j * TG, (j + 1) * TG), and the simdgroups'
     // tie counts of every chunk meet in threadgroup memory at once.
-    uint hits = 0;
+    ulong hits = 0ul;
     if (skip == 0) {
         for (uint j = 0; j < PER; ++j) {
-            hits |= uint(j * TG + tid < n && keys[j] >= threshold) << j;
+            hits |= ulong(j * TG + tid < n && keys[j] >= threshold) << j;
         }
     } else {
-        uint ties = 0;
+        ulong ties = 0ul;
         for (uint j = 0; j < PER; ++j) {
             const uint tie = uint(j * TG + tid < n && keys[j] == threshold);
-            ties |= tie << j;
+            ties |= ulong(tie) << j;
             const uint simd_ties = simd_sum(tie);
             if (lane == 0) {
                 sg_counts[j][sg] = simd_ties;
@@ -302,9 +302,9 @@ _DECODE_SELECT_RADIX_CORE = r"""
         for (uint j = 0; j < PER; ++j) {
             const uint v = sg_counts[j][lane];
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-            const uint tie = (ties >> j) & 1u;
+            const uint tie = uint((ties >> j) & 1ul);
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= uint(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
+            hits |= ulong(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
             carry += simd_sum(v);
         }
     }
@@ -317,7 +317,7 @@ _DECODE_SELECT_ROWS_MASK_EPILOGUE = r"""
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
         if (e < n) {
-            const bool hit = (hits >> j) & 1u;
+            const bool hit = ((hits >> j) & 1ul) != 0ul;
             for (uint r = 0; r < R; ++r) {
                 out_row[e * R + r] = hit;
             }
@@ -349,7 +349,7 @@ _DECODE_SELECT_MASK_EPILOGUE = r"""
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
         if (e < n) {
-            const bool hit = (hits >> j) & 1u;
+            const bool hit = ((hits >> j) & 1ul) != 0ul;
             for (uint r = 0; r < R; ++r) {
                 mask[e * R + r] = hit;
             }
@@ -369,7 +369,7 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint j = 0; j < PER; ++j) {
-        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        const uint simd_hits = simd_sum(uint((hits >> j) & 1ul));
         if (lane == 0) {
             sg_counts[j][sg] = simd_hits;
         }
@@ -379,7 +379,7 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
     for (uint j = 0; j < PER; ++j) {
         const uint v = sg_counts[j][lane];
         const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-        const uint hit = (hits >> j) & 1u;
+        const uint hit = uint((hits >> j) & 1ul);
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
         if (hit) {
             const uint e = j * TG + tid;

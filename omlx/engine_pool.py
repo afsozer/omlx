@@ -3531,11 +3531,19 @@ class EnginePool:
                 if not hot_cache_attempted:
                     # Cached prefix blocks give way before any model does.
                     hot_cache_attempted = True
+                    force_throttle_release = (
+                        current >= target
+                        or self._find_lru_prefill_eviction_victim(
+                            exclude_model_id=exclude_model_id
+                        )
+                        is None
+                    )
                     gain = await self._release_hot_cache_for_prefill(
                         exclude_model_id,
                         request_id,
                         current + predicted - target,
                         reason,
+                        force_for_throttle=force_throttle_release,
                     )
                     if gain > 0:
                         hot_cache_released = True
@@ -3625,7 +3633,13 @@ class EnginePool:
         return max(0, int(getattr(budget, "total_bytes", 0) or 0))
 
     async def _release_hot_cache_for_prefill(
-        self, model_id: str, request_id: str, shortfall: int, reason: str
+        self,
+        model_id: str,
+        request_id: str,
+        shortfall: int,
+        reason: str,
+        *,
+        force_for_throttle: bool = False,
     ) -> int:
         """Release hot cache for a prefill; return how far its target rose.
 
@@ -3650,6 +3664,7 @@ class EnginePool:
         if (
             reason == "adaptive_prefill_throttle"
             and getattr(scheduler, "_prefill_speed_priority", False) is not True
+            and not force_for_throttle
         ):
             # The throttle shrinks the chunk instead, so keep the cache.
             return 0
