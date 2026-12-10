@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+import weakref
 from pathlib import Path
 
 import mlx.core as mx
@@ -254,6 +256,40 @@ class _LazyVisionTower:
         self._vision_config = vision_config
         self._model_path = Path(model_path)
         self.patch_embed = _LazyVisionPatchStub(mx.bfloat16)
+        self._lock = threading.Lock()
+        self._cached_vt: VisionModel | None = None
+        self._evict_timer: threading.Timer | None = None
+        self._ttl_s = float(os.environ.get("OMLX_LAZY_VISION_TTL", "60"))
+        self._ram_evict_gb = float(os.environ.get("OMLX_LAZY_VISION_EVICT_GB", "24.0"))
+
+    def _cancel_timer_locked(self) -> None:
+        if self._evict_timer is not None:
+            self._evict_timer.cancel()
+            self._evict_timer = None
+
+    def _evict_locked(self, reason: str) -> None:
+        self._cancel_timer_locked()
+        if self._cached_vt is not None:
+            self._cached_vt = None
+            mx.clear_cache()
+            logger.info("Lazy F_NOCACHE ViT evicted (%s; 0 MB retained)", reason)
+
+    @staticmethod
+    def _ttl_evict_callback(self_ref: weakref.ref) -> None:
+        inst = self_ref()
+        if inst is None:
+            return
+        with inst._lock:
+            if inst._evict_timer is not None:
+                inst._evict_timer = None
+            if inst._cached_vt is not None:
+                inst._cached_vt = None
+                mx.clear_cache()
+                logger.info("Lazy F_NOCACHE ViT idle TTL expired (0 MB retained)")
+
+    def evict(self) -> None:
+        with self._lock:
+            self._evict_locked("manual")
 
     def _load_vision_weights(self) -> list[tuple[str, mx.array]]:
         index_path = self._model_path / "model.safetensors.index.json"
@@ -310,9 +346,21 @@ class _LazyVisionTower:
                     if norm_key.startswith("vision_tower."):
                         norm_key = norm_key[len("vision_tower.") :]
                     arr = _safetensors_dtype_to_mx(raw, ent["dtype"], ent["shape"])
-                    if norm_key == "patch_embed.proj.weight" and arr.ndim == 5:
+                    if norm_key == "patch_embed.proj.weight":
                         vc = self._vision_config
-                        if arr.shape[1] == vc.in_channels and arr.shape[-1] != vc.in_channels:
+                        if arr.ndim == 2:
+                            arr = arr.reshape(
+                                -1,
+                                vc.in_channels,
+                                vc.temporal_patch_size,
+                                vc.patch_size,
+                                vc.patch_size,
+                            )
+                        if (
+                            arr.ndim == 5
+                            and arr.shape[1] == vc.in_channels
+                            and arr.shape[-1] != vc.in_channels
+                        ):
                             arr = arr.transpose(0, 2, 3, 4, 1)
                     weights[norm_key] = arr
             finally:
@@ -320,28 +368,55 @@ class _LazyVisionTower:
         return list(weights.items())
 
     def __call__(self, pixel_values: mx.array, grid_thw: mx.array):
-        t0 = time.perf_counter()
-        vt = VisionModel(self._vision_config)
-        vis_weights = self._load_vision_weights()
-        vt.load_weights(vis_weights, strict=True)
-        mx.eval(vt.parameters())
-        t_load = time.perf_counter()
-        out = vt(pixel_values, grid_thw)
-        if isinstance(out, tuple):
-            mx.eval(*[x for x in out if isinstance(x, mx.array)])
-        else:
-            mx.eval(out)
-        t_gpu = time.perf_counter()
-        del vt
-        del vis_weights
-        mx.clear_cache()
-        logger.info(
-            "Lazy F_NOCACHE ViT encoded image: load=%.0f ms gpu=%.0f ms (total=%.0f ms, 0 MB retained)",
-            (t_load - t0) * 1e3,
-            (t_gpu - t_load) * 1e3,
-            (t_gpu - t0) * 1e3,
-        )
-        return out
+        with self._lock:
+            self._cancel_timer_locked()
+            t0 = time.perf_counter()
+            cache_hit = self._cached_vt is not None
+            try:
+                if self._cached_vt is None:
+                    vt = VisionModel(self._vision_config)
+                    vis_weights = self._load_vision_weights()
+                    vt.load_weights(vis_weights, strict=True)
+                    mx.eval(vt.parameters())
+                    del vis_weights
+                    self._cached_vt = vt
+                t_load = time.perf_counter()
+                out = self._cached_vt(pixel_values, grid_thw)
+                if isinstance(out, tuple):
+                    mx.eval(*[x for x in out if isinstance(x, mx.array)])
+                else:
+                    mx.eval(out)
+                t_gpu = time.perf_counter()
+            except Exception:
+                self._evict_locked("error")
+                raise
+
+            active_gb = mx.get_active_memory() / (1024**3)
+            if self._ttl_s <= 0 or active_gb > self._ram_evict_gb:
+                self._evict_locked(
+                    f"active_ram={active_gb:.2f}GB>{self._ram_evict_gb:.1f}GB"
+                    if self._ttl_s > 0
+                    else "ttl=0"
+                )
+                retained = "0 MB retained"
+            else:
+                timer = threading.Timer(
+                    self._ttl_s, _LazyVisionTower._ttl_evict_callback, args=(weakref.ref(self),)
+                )
+                timer.daemon = True
+                timer.start()
+                self._evict_timer = timer
+                retained = f"cached ttl={self._ttl_s:.0f}s"
+
+            logger.info(
+                "Lazy F_NOCACHE ViT encoded image (hit=%s): load=%.0f ms gpu=%.0f ms (total=%.0f ms, %s)",
+                cache_hit,
+                (t_load - t0) * 1e3,
+                (t_gpu - t_load) * 1e3,
+                (t_gpu - t0) * 1e3,
+                retained,
+            )
+            return out
 
 
 class Model(Qwen3_5Model):

@@ -2127,7 +2127,9 @@ def contiguous_causal_gathered_qsa(
         ).astype(queries.dtype)
         quantized_kv = False
     elif quantized_kv and key_tokens > 16384:
-        query_chunk = min(query_chunk, 32)
+        # Stay strictly below _TOKEN_MAJOR_MIN_QUERIES (32) so 16K..128K
+        # prefill never triggers 1,088 full-cache affine4 transposes/chunk.
+        query_chunk = min(query_chunk, 16)
 
     outputs: list[mx.array] = []
     groups = num_query_heads // num_key_value_heads

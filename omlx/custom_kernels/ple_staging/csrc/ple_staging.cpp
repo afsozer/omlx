@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -210,10 +211,13 @@ struct Job {
   std::vector<int64_t> row_ids;
   std::shared_ptr<BufferLease> lease;
   std::atomic<bool> done{false};
+  std::atomic<bool> cancelled{false};
   std::mutex wait_mu;
   std::condition_variable wait_cv;
   int error_errno = 0;
   std::string error_msg;
+
+  void cancel() { cancelled.store(true, std::memory_order_release); }
 };
 
 // Persistent lightweight worker pool for parallel F_NOCACHE preads.
@@ -310,7 +314,8 @@ class PreadPool {
 class PackedPleReader {
  public:
   PackedPleReader(const std::string& path, int64_t total_rows, int cache_mb, int num_threads)
-      : total_rows_(total_rows),
+      : owner_pid_(::getpid()),
+        total_rows_(total_rows),
         pool_state_(std::make_shared<BufferPoolState>()),
         io_pool_(std::max(1, std::min(num_threads, 16))) {
     if (total_rows <= 0) {
@@ -364,15 +369,28 @@ class PackedPleReader {
   ~PackedPleReader() { close(); }
 
   void close() {
+    if (::getpid() != owner_pid_) {
+      // Fork child: inherited threads and mutexes do not exist; only close fd.
+      if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+      }
+      closed_ = true;
+      return;
+    }
     {
       std::lock_guard<std::mutex> lock(async_mu_);
       if (closed_) return;
       closed_ = true;
+      for (auto& job : pending_jobs_) {
+        if (job) job->cancel();
+      }
     }
     async_cv_.notify_all();
     if (async_thread_.joinable()) {
       async_thread_.join();
     }
+    std::unique_lock<std::shared_mutex> wlock(rw_mu_);
     io_pool_.shutdown();
     if (fd_ >= 0) {
       ::close(fd_);
@@ -436,7 +454,15 @@ class PackedPleReader {
     if (!job->error_msg.empty()) {
       throw std::runtime_error(job->error_msg);
     }
-    return wrap_lease(std::move(job->lease), out_shape);
+    std::shared_ptr<BufferLease> lease;
+    {
+      std::lock_guard<std::mutex> lock(job->wait_mu);
+      lease = std::move(job->lease);
+    }
+    if (!lease) {
+      throw std::runtime_error("PLE prefetch job already consumed or cancelled");
+    }
+    return wrap_lease(std::move(lease), out_shape);
   }
 
   mx::array gather(
@@ -552,6 +578,7 @@ class PackedPleReader {
   }
 
   std::string execute_gather(const std::vector<int64_t>& row_ids, uint16_t* dst_bf16) {
+    std::shared_lock<std::shared_mutex> rlock(rw_mu_);
     const size_t n = row_ids.size();
     calls_.fetch_add(1, std::memory_order_relaxed);
     rows_total_.fetch_add(n, std::memory_order_relaxed);
@@ -659,8 +686,13 @@ class PackedPleReader {
         job = std::move(pending_jobs_.front());
         pending_jobs_.erase(pending_jobs_.begin());
       }
-      job->error_msg = execute_gather(job->row_ids, static_cast<uint16_t*>(job->lease->address));
-      {
+      if (job->cancelled.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(job->wait_mu);
+        job->lease.reset();
+        job->error_msg = "PLE prefetch job cancelled";
+        job->done.store(true, std::memory_order_release);
+      } else {
+        job->error_msg = execute_gather(job->row_ids, static_cast<uint16_t*>(job->lease->address));
         std::lock_guard<std::mutex> lock(job->wait_mu);
         job->done.store(true, std::memory_order_release);
       }
@@ -668,6 +700,8 @@ class PackedPleReader {
     }
   }
 
+  pid_t owner_pid_ = 0;
+  std::shared_mutex rw_mu_;
   int fd_ = -1;
   int64_t total_rows_ = 0;
   std::vector<CacheSet> sets_;
@@ -701,7 +735,7 @@ NB_MODULE(_ext, m) {
       "abi_probe",
       [](const mx::array& a) { return static_cast<int64_t>(a.size()); },
       nb::arg("a"));
-  nb::class_<Job>(m, "Job");
+  nb::class_<Job>(m, "Job").def("cancel", &Job::cancel);
   nb::class_<PackedPleReader>(m, "Reader")
       .def(
           nb::init<const std::string&, int64_t, int, int>(),

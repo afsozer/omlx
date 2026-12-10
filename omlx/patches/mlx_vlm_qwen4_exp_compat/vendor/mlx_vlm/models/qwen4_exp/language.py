@@ -4737,13 +4737,7 @@ class DiskBackedShardedEmbedding(nn.Module):
             if self._prefetch_closed:
                 return
             if self._packed_reader is not None:
-                host_c = np.ascontiguousarray(host, dtype=np.int64)
-                key = host_c.tobytes()
-                if key in self._packed_pending:
-                    return
-                while len(self._packed_pending) >= 2:
-                    self._packed_pending.pop(next(iter(self._packed_pending)))
-                self._packed_pending[key] = self._packed_reader.prefetch_async(host_c)
+                self._prefetch_packed_host_locked(host)
                 return
             plan = self._plan(host)
             if plan is None:
@@ -4759,6 +4753,25 @@ class DiskBackedShardedEmbedding(nn.Module):
                 plan,
                 self._prefetch_executor.submit(self._assemble, host, plan),
             )
+
+    def _prefetch_packed_host_locked(self, host: np.ndarray) -> None:
+        host_c = np.ascontiguousarray(host, dtype=np.int64)
+        key = host_c.tobytes()
+        if key in self._packed_pending:
+            return
+        while len(self._packed_pending) >= 4:
+            evicted = self._packed_pending.pop(next(iter(self._packed_pending)))
+            evicted.cancel()
+        self._packed_pending[key] = self._packed_reader.prefetch_async(host_c)
+
+    def prefetch_host(self, host: np.ndarray) -> None:
+        """Start an async packed F_NOCACHE gather from already-materialized host row ids."""
+        if host.size == 0 or self._packed_reader is None:
+            return
+        with self._prefetch_lock:
+            if self._prefetch_closed or self._packed_reader is None:
+                return
+            self._prefetch_packed_host_locked(host)
 
     def __call__(self, indices: mx.array) -> mx.array:
         self._require_owner()
@@ -4900,6 +4913,8 @@ class DiskBackedShardedEmbedding(nn.Module):
                 # module resource lock while waiting for a worker or row read.
                 self._prefetch_executor.shutdown(wait=True, cancel_futures=True)
                 self._pending.clear()
+                for job in self._packed_pending.values():
+                    job.cancel()
                 self._packed_pending.clear()
             if self._packed_reader is not None:
                 try:
@@ -4908,12 +4923,14 @@ class DiskBackedShardedEmbedding(nn.Module):
                     tot = st.get("rows_total", 0)
                     rate = (100.0 * hits / tot) if tot else 0.0
                     logger.info(
-                        "Qwen4 packed 80B F_NOCACHE PLE stats: calls=%d rows=%d hit=%.1f%% preads=%d (%.2f MB)",
+                        "Qwen4 packed 80B F_NOCACHE PLE stats: calls=%d rows=%d hit=%.1f%% preads=%d (%.2f MB) async=%d ready=%d",
                         st.get("calls", 0),
                         tot,
                         rate,
                         st.get("pread_calls", 0),
                         st.get("pread_bytes", 0) / (1024 * 1024),
+                        st.get("async_prefetches", 0),
+                        st.get("async_ready_hits", 0),
                     )
                 except Exception:
                     pass
@@ -5602,6 +5619,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             mx.async_eval(input_ids, cache[3])
         else:
             mx.async_eval(input_ids)
+        if (
+            getattr(self.ngram_embedding, "_packed_reader", None) is not None
+            and os.environ.get("OMLX_PLE_L0_PREFETCH", "1") != "0"
+        ):
+            tokens = np.asarray(input_ids).astype(np.int64)
+            history = np.concatenate(
+                [self._host_previous_context(tokens, cache), tokens], axis=-1
+            )
+            indices = self._host_ngram_indices(history, tokens.shape[1])
+            self.ngram_embedding.prefetch_host(indices.reshape(-1))
 
     def _host_previous_context(self, tokens: np.ndarray, cache) -> np.ndarray:
         """The previous ``context_len`` tokens on the host."""

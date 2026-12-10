@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ __all__ = [
 ]
 
 _EPS = 1e-6
+_COMPILE_SHAPELESS = functools.partial(mx.compile, shapeless=True)
 
 
 def _loop_matmul(x: mx.array, w_t: mx.array, *, row_exact: bool = False) -> mx.array:
@@ -41,13 +43,13 @@ def _rms_norm_one_plus(x: mx.array, w: mx.array, eps: float = _EPS) -> mx.array:
     return x * mx.rsqrt(ms + eps) * (1.0 + w.astype(mx.float32))
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _rms_norm_scaled(x: mx.array, scale_f32: mx.array) -> mx.array:
     ms = mx.mean(x * x, axis=-1, keepdims=True)
     return x * mx.rsqrt(ms + _EPS) * scale_f32
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _ws_pre_rms_match(
     af: mx.array,
     sf: mx.array,
@@ -62,7 +64,7 @@ def _ws_pre_rms_match(
     return s_hat, ns, na
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _ws_pre_mul_ref(
     af: mx.array,
     sf: mx.array,
@@ -75,7 +77,7 @@ def _ws_pre_mul_ref(
     return s_hat, ns, na
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _ws_post_rms_match(
     af: mx.array,
     s_hat: mx.array,
@@ -88,7 +90,7 @@ def _ws_post_rms_match(
     return af + gs_tanh * (s_hat - af) + gm * (delta * (af_rms / d_rms))
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _ws_post_plain(
     af: mx.array,
     s_hat: mx.array,
@@ -99,7 +101,7 @@ def _ws_post_plain(
     return af + gs_tanh * (s_hat - af) + gm * delta
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _mix_post_rms_match(
     x4: mx.array,
     delta: mx.array,
@@ -111,7 +113,7 @@ def _mix_post_rms_match(
     return one_plus_dk * x4 + gamma * (delta * (x_rms / d_rms))
 
 
-@mx.compile
+@_COMPILE_SHAPELESS
 def _mix_post_plain(
     x4: mx.array,
     delta: mx.array,
