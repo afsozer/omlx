@@ -283,9 +283,11 @@ class _LazyVisionTower:
             if inst._evict_timer is not None:
                 inst._evict_timer = None
             if inst._cached_vt is not None:
+                # Release Python/MLX array references without calling mx.clear_cache()
+                # from the background timer thread so active text decode never suffers
+                # a surprise Metal buffer-pool flush.
                 inst._cached_vt = None
-                mx.clear_cache()
-                logger.info("Lazy F_NOCACHE ViT idle TTL expired (0 MB retained)")
+                logger.info("Lazy F_NOCACHE ViT idle TTL expired (weights released)")
 
     def evict(self) -> None:
         with self._lock:

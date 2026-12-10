@@ -13,6 +13,7 @@ Key features:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -775,12 +776,18 @@ class MemoryMonitor:
         if num_tokens <= 0:
             return 0
         if self._prefill_memory_profile is not None:
-            return (
-                self._prefill_memory_profile.estimate_resident_kv_bytes(
-                    num_tokens, chunk_tokens=chunk_tokens
-                )
-                + self._fixed_state_bytes
+            profile_kv = self._prefill_memory_profile.estimate_resident_kv_bytes(
+                num_tokens, chunk_tokens=chunk_tokens
             )
+            if (
+                isinstance(self._prefill_memory_profile, _Qwen4ExpPrefillMemoryProfile)
+                and self._kv_bytes_per_token_override is not None
+            ):
+                profile_kv = min(
+                    profile_kv,
+                    int(self._kv_bytes_per_token_override * int(num_tokens)),
+                )
+            return profile_kv + self._fixed_state_bytes
         total = self.estimate_prompt_kv_bytes(num_tokens)
 
         if self._rotating_layer_specs:
@@ -1396,10 +1403,15 @@ class _Qwen4ExpPrefillMemoryProfile:
     ) -> int:
         if num_tokens <= 0 or self.qsa_layers <= 0:
             return 0
+        if os.environ.get("OMLX_QSA_COMPACT_INDEXER", "1") != "0":
+            indexer_per_tok = self.indexer_head_dim * self.dtype_size / max(
+                self.compress_ratio, 1
+            )
+        else:
+            indexer_per_tok = self.indexer_head_dim * self.dtype_size + 3 * 8
         per_layer = (
             2 * self.num_kv_heads * self.head_dim * self.dtype_size
-            + self.indexer_head_dim * self.dtype_size
-            + 3 * 8
+            + indexer_per_tok
         )
         return int(self.qsa_layers * per_layer * int(num_tokens))
 
@@ -1422,6 +1434,20 @@ class _Qwen4ExpPrefillMemoryProfile:
         core_kv = kv_len
         if gathered_core and kv_len > self.indexer_budget:
             core_kv = min(kv_len, self.indexer_budget + self.compress_ratio - 1)
+
+        # In-register affine-4 NAX QSA streams 1 query per threadgroup without
+        # materializing a dense [H, query_tokens, core_kv] FP32 score sheet.
+        if (
+            gathered_core
+            and os.environ.get("OMLX_QSA_NAX_Q4", "1") != "0"
+            and self.head_dim == 256
+            and self.num_kv_heads == 2
+            and query_tokens >= 3
+        ):
+            core = int(
+                self.num_attention_heads * query_tokens * self.head_dim * self.dtype_size
+            )
+            return indexer + core
 
         # The head_dim-256 sdpa256 patch keeps long-context prefill O(L):
         # consult the same bounded-route registry the generic estimator uses
@@ -2177,13 +2203,15 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     if not isinstance(effective_kv_dtype, (int, float)) or effective_kv_dtype <= 0:
         return None
 
-    # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
-    # MRoPE coordinates for every cached token. Text-only positions use one
-    # coordinate, but charging all three keeps image requests conservative.
+    # Compacted QSA stores 4:1 pooled indexer keys (raw tail bounded to 32..256 toks).
+    if os.environ.get("OMLX_QSA_COMPACT_INDEXER", "1") != "0":
+        compress_ratio = max(int(_cfg_get(config, "indexer_compress_ratio") or 4), 1)
+        indexer_per_tok = indexer_head_dim * float(dtype_size) / compress_ratio
+    else:
+        indexer_per_tok = indexer_head_dim * float(dtype_size) + 3 * 8
     per_layer = (
         2 * num_kv_heads * head_dim * float(effective_kv_dtype)
-        + indexer_head_dim * float(dtype_size)
-        + 3 * 8
+        + indexer_per_tok
     )
     return float(qsa_layers * per_layer)
 

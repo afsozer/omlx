@@ -5586,8 +5586,10 @@ class Scheduler:
             held = releasable(self.get_active_hot_cache_block_hashes())
         else:
             held = self._hot_cache_cpu_bytes()
-        held = min(held - own_prefix_bytes, reserved)
-        return int(max(0, held) * self._hot_cache_limit_factor())
+        used_hot = self._hot_cache_cpu_bytes()
+        unused_slack = max(0, reserved - used_hot)
+        credit_bytes = min(max(0, held - own_prefix_bytes) + unused_slack, reserved)
+        return int(credit_bytes * self._hot_cache_limit_factor())
 
     def _prefill_abort_description(self) -> tuple[int, int, float]:
         """Return (base cap, safety cap, margin) for diagnostics."""
@@ -6327,6 +6329,16 @@ class Scheduler:
             - unreleased_graphics_bytes(active + cache, fresh=refresh_mlx_active)
             - hot_cache_bytes
         )
+        # When idle and sampling from the event loop (refresh_mlx_active=False),
+        # ignore a stale high-water MLX active sample from an already-finished request
+        # once phys_footprint reflects the reclaimed memory.
+        if (
+            not refresh_mlx_active
+            and not getattr(self, "running", None)
+            and not getattr(self, "prefilling", None)
+            and (time.monotonic() - getattr(self, "_last_mlx_active_memory_at", 0.0)) > 0.5
+        ):
+            return max(phys, 0)
         return max(active, phys, 0)
 
     def get_active_hot_cache_block_hashes(self) -> set[bytes]:
@@ -11927,35 +11939,49 @@ class Scheduler:
                                 f"stateful cache type, falling back to full prefill "
                                 f"for deterministic kickoff"
                             )
-                        elif self._trim_prompt_cache_for_generation(
-                            request.prompt_cache
-                        ):
-                            request.cached_tokens = max(0, request.cached_tokens - 1)
-                            request.remaining_tokens = request.prompt_token_ids[-1:]
-                            logger.debug(
-                                f"Request {request.request_id}: exact cache hit adjusted "
-                                f"to N-1 state for generation kickoff "
-                                f"(cached_tokens={request.cached_tokens}, "
-                                f"remaining={len(request.remaining_tokens)})"
-                            )
                         else:
-                            # Fallback to full recompute when cache layers cannot
-                            # be safely trimmed by one token (e.g., non-trimmable
-                            # recurrent state caches).
-                            if self.paged_cache_manager is not None:
-                                self.paged_cache_manager.delete_block_table(
-                                    request.request_id
+                            # Compacted QSA caches without a raw tail must stay
+                            # compress_ratio-aligned (4 tokens) so trimming an
+                            # exact 256*k prefix hit never strands a partial block.
+                            trim_n = 1
+                            for _c in request.prompt_cache or ():
+                                _base = int(getattr(_c, "_index_base_offset", 0) or 0)
+                                _off = int(getattr(_c, "_index_offset", 0) or 0)
+                                _ratio = int(getattr(_c, "_pooled_index_ratio", 4) or 4)
+                                if _base > 0 and (_off - _base) < 1 and request.cached_tokens >= _ratio:
+                                    trim_n = max(trim_n, _ratio)
+                            if self._trim_prompt_cache_by_tokens(
+                                request.prompt_cache, trim_n
+                            ):
+                                request.cached_tokens = max(
+                                    0, request.cached_tokens - trim_n
                                 )
-                            request.prompt_cache = None
-                            request.block_table = None
-                            request.cached_tokens = 0
-                            request.prefill_resumed_tokens = 0
-                            request.shared_prefix_blocks = 0
-                            request.remaining_tokens = request.prompt_token_ids
-                            logger.debug(
-                                f"Request {request.request_id}: exact cache hit could "
-                                f"not be trimmed safely, falling back to full prefill"
-                            )
+                                request.remaining_tokens = request.prompt_token_ids[
+                                    -trim_n:
+                                ]
+                                logger.debug(
+                                    f"Request {request.request_id}: exact cache hit adjusted "
+                                    f"to N-{trim_n} state for generation kickoff "
+                                    f"(cached_tokens={request.cached_tokens}, "
+                                    f"remaining={len(request.remaining_tokens)})"
+                                )
+                            else:
+                                # Fallback to full recompute when cache layers cannot
+                                # be safely trimmed (e.g., non-trimmable recurrent caches).
+                                if self.paged_cache_manager is not None:
+                                    self.paged_cache_manager.delete_block_table(
+                                        request.request_id
+                                    )
+                                request.prompt_cache = None
+                                request.block_table = None
+                                request.cached_tokens = 0
+                                request.prefill_resumed_tokens = 0
+                                request.shared_prefix_blocks = 0
+                                request.remaining_tokens = request.prompt_token_ids
+                                logger.debug(
+                                    f"Request {request.request_id}: exact cache hit could "
+                                    f"not be trimmed safely, falling back to full prefill"
+                                )
                     if block_table.num_tokens < original_tokens:
                         logger.debug(
                             f"Request {request.request_id}: partial cache hit, "

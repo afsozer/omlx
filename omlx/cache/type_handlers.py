@@ -7,6 +7,7 @@ from mlx-lm, enabling type-aware cache operations like slicing and reconstructio
 """
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -2012,17 +2013,322 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
 
 
 class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
-    """Store Qwen4 quantized QSA caches as dense APC-compatible blocks."""
+    """Store Qwen4 quantized QSA caches natively in affine4/8 packed form.
+
+    Wire shapes (all 4-aligned full APC blocks use the 7-tuple, 3.22x smaller
+    than BF16 dequantized blocks with zero lossy re-quantization on restore):
+    - 7-tuple: ``(k_w, k_s, k_b, v_w, v_s, v_b, pooled_index_keys)``
+    - 9-tuple: ``(k_w, k_s, k_b, v_w, v_s, v_b, pooled_index_keys, tail_k, tail_p)``
+    - 8-tuple: ``(k_w, k_s, k_b, v_w, v_s, v_b, index_keys, index_position_ids)``
+    Legacy 3/4/5-tuple BF16 blocks remain readable via the parent handler.
+    """
 
     @property
     def cache_type(self) -> CacheType:
         return CacheType.QWEN4_QSA_QUANTIZED_KVCACHE
 
+    @staticmethod
+    def _validate_native_quantized_state(elements: tuple[Any, ...]) -> int:
+        n_el = len(elements)
+        if n_el not in (7, 8, 9):
+            return Qwen4QSAKVCacheHandler._validate_serialized_state(elements)
+        kv_parts = elements[:6]
+        if all(p is None for p in kv_parts):
+            return 0
+        if any(p is None for p in kv_parts):
+            raise ValueError("Native quantized QSA cache requires all 6 K/V tensors")
+        k_w, k_s, k_b, v_w, v_s, v_b = kv_parts
+        if any(getattr(p, "ndim", 0) != 4 for p in kv_parts):
+            raise ValueError("Native quantized QSA K/V tensors must be 4-D")
+        if v_w.shape != k_w.shape or not (
+            k_s.shape == k_b.shape == v_s.shape == v_b.shape
+        ):
+            raise ValueError(
+                f"Native quantized QSA K/V shape mismatch: w={k_w.shape}/{v_w.shape}, "
+                f"s={k_s.shape}/{v_s.shape}"
+            )
+        batch = int(k_w.shape[0])
+        seq_len = int(k_w.shape[2])
+        if int(k_s.shape[0]) != batch or int(k_s.shape[2]) != seq_len:
+            raise ValueError(
+                f"Native quantized QSA scale/weight mismatch: w={k_w.shape}, s={k_s.shape}"
+            )
+        if n_el == 7:
+            pooled = elements[6]
+            if pooled is None or pooled.ndim != 3 or int(pooled.shape[0]) != batch:
+                raise ValueError("Native 7-tuple QSA cache requires [B, blocks, D] pooled keys")
+            if int(pooled.shape[1]) * 4 != seq_len:
+                raise ValueError(
+                    f"Native 7-tuple QSA length mismatch: kv={seq_len}, pooled={pooled.shape[1]}*4"
+                )
+            return seq_len
+        if n_el == 9:
+            pooled, tail_k, tail_p = elements[6], elements[7], elements[8]
+            if any(x is None for x in (pooled, tail_k, tail_p)):
+                raise ValueError("Native 9-tuple QSA cache requires pooled + tail tensors")
+            rem = seq_len - int(pooled.shape[1]) * 4
+            if (
+                int(pooled.shape[0]) != batch
+                or rem < 0
+                or int(tail_k.shape[1]) < rem
+                or int(tail_p.shape[2]) != int(tail_k.shape[1])
+            ):
+                raise ValueError(
+                    f"Native 9-tuple QSA length mismatch: kv={seq_len}, "
+                    f"pooled={pooled.shape[1]}*4, tail={tail_k.shape[1]}"
+                )
+            return seq_len
+        index_keys, pos_ids = elements[6], elements[7]
+        if any(x is None for x in (index_keys, pos_ids)):
+            raise ValueError("Native 8-tuple QSA cache requires raw index keys and positions")
+        if (
+            index_keys.ndim != 3
+            or pos_ids.ndim != 3
+            or int(index_keys.shape[0]) != batch
+            or int(pos_ids.shape[0]) != batch
+            or int(index_keys.shape[1]) != seq_len
+            or int(pos_ids.shape[2]) != seq_len
+        ):
+            raise ValueError(
+                f"Native 8-tuple QSA length mismatch: kv={seq_len}, "
+                f"idx={index_keys.shape}, pos={pos_ids.shape}"
+            )
+        return seq_len
+
+    def get_state_seq_len_from_tuple(self, state_tuple: tuple[Any, ...]) -> int:
+        return self._validate_native_quantized_state(tuple(state_tuple))
+
     def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        if (
+            os.environ.get("OMLX_QSA_NATIVE_APC", "1") != "0"
+            and getattr(cache_obj, "keys", None) is not None
+            and isinstance(cache_obj.keys, (tuple, list))
+            and len(cache_obj.keys) == 3
+        ):
+            keys_t, values_t, _, _ = cache_obj.state
+            idx_elems = self._serialize_indexer_elements(
+                keys_t[0], values_t[0], cache_obj
+            )
+            elements = (*keys_t, *values_t, *idx_elems[2:])
+            self._validate_native_quantized_state(elements)
+            return elements
         keys, values = cache_obj.dequantize_for_apc()
         elements = self._serialize_indexer_elements(keys, values, cache_obj)
         self._validate_serialized_state(elements)
         return elements
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        elements = self.serialize_state(cache_obj)
+        if len(elements) in (7, 8, 9):
+            out: dict[str, Any] = {
+                "keys": elements[0],
+                "values": elements[3],
+                "states": elements,
+                "offset": getattr(cache_obj, "offset", 0),
+                "cache_type": self.cache_type.value,
+            }
+            if len(elements) == 8:
+                out["index_keys"] = elements[6]
+                out["index_position_ids"] = elements[7]
+            else:
+                out["pooled_index_keys"] = elements[6]
+            return out
+        return super().extract_state(cache_obj)
+
+    def slice_state_tuple(
+        self,
+        elements: tuple[Any, ...],
+        start_idx: int,
+        actual_end: int,
+    ) -> tuple[Any, ...]:
+        n_el = len(elements)
+        if n_el not in (7, 8, 9):
+            return super().slice_state_tuple(elements, start_idx, actual_end)
+        kv_sl = tuple(p[:, :, start_idx:actual_end, :] for p in elements[:6])
+        if n_el == 8:
+            return (
+                *kv_sl,
+                elements[6][:, start_idx:actual_end, :],
+                elements[7][:, :, start_idx:actual_end],
+            )
+        pooled = elements[6]
+        if start_idx % 4 == 0 and actual_end % 4 == 0:
+            return (*kv_sl, pooled[:, start_idx // 4 : actual_end // 4, :])
+        if n_el == 9 and start_idx % 4 == 0:
+            aligned_end = (actual_end // 4) * 4
+            tail_k, tail_p = elements[7], elements[8]
+            tail_base = int(elements[0].shape[2]) - int(tail_k.shape[1])
+            if aligned_end >= tail_base:
+                ls = aligned_end - tail_base
+                le = actual_end - tail_base
+                return (
+                    *kv_sl,
+                    pooled[:, start_idx // 4 : aligned_end // 4, :],
+                    tail_k[:, ls:le, :],
+                    tail_p[:, :, ls:le],
+                )
+        raise ValueError(
+            f"Native quantized QSA block slice [{start_idx}:{actual_end}] must be 4-token aligned"
+        )
+
+    def slice_state(
+        self,
+        state: dict[str, Any],
+        start_idx: int,
+        end_idx: int,
+    ) -> dict[str, Any] | None:
+        if not HAS_MLX:
+            return None
+        elements = state.get("states")
+        if elements is None or len(elements) not in (7, 8, 9):
+            return super().slice_state(state, start_idx, end_idx)
+        elements = tuple(elements)
+        seq_len = self._validate_native_quantized_state(elements)
+        actual_end = min(end_idx, seq_len)
+        if seq_len <= 0 or start_idx >= actual_end:
+            return None
+        sliced = self.slice_state_tuple(elements, start_idx, actual_end)
+        out: dict[str, Any] = {
+            "keys": sliced[0],
+            "values": sliced[3],
+            "states": sliced,
+            "cache_type": self.cache_type.value,
+        }
+        if len(sliced) == 8:
+            out["index_keys"] = sliced[6]
+            out["index_position_ids"] = sliced[7]
+        else:
+            out["pooled_index_keys"] = sliced[6]
+        return out
+
+    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
+        if not HAS_MLX or not states:
+            return {}
+        parsed = []
+        arities = set()
+        for state in states:
+            elements = state.get("states")
+            if elements is None:
+                return super().concatenate_states(states)
+            elements = tuple(elements)
+            arities.add(len(elements))
+            parsed.append(elements)
+        if arities <= {3, 4, 5}:
+            return super().concatenate_states(states)
+        state_lengths = [self._validate_native_quantized_state(e) for e in parsed]
+        if any(length == 0 for length in state_lengths) and any(
+            length > 0 for length in state_lengths
+        ):
+            raise ValueError(
+                "Non-empty native quantized QSA prefix chains cannot contain empty cache blocks"
+            )
+        if arities == {7} or (
+            arities <= {7, 9}
+            and len(parsed[-1]) == 9
+            and all(len(e) == 7 for e in parsed[:-1])
+        ):
+            kv_cat = tuple(
+                mx.concatenate([e[i] for e in parsed if e[i] is not None], axis=2)
+                for i in range(6)
+            )
+            cp = mx.concatenate([e[6] for e in parsed if e[6] is not None], axis=1)
+            st_tuple: tuple[Any, ...] = (
+                (*kv_cat, cp, parsed[-1][7], parsed[-1][8])
+                if len(parsed[-1]) == 9
+                else (*kv_cat, cp)
+            )
+            return {
+                "keys": kv_cat[0],
+                "values": kv_cat[3],
+                "pooled_index_keys": cp,
+                "states": st_tuple,
+                "cache_type": self.cache_type.value,
+            }
+        if arities == {8}:
+            kv_cat = tuple(
+                mx.concatenate([e[i] for e in parsed if e[i] is not None], axis=2)
+                for i in range(6)
+            )
+            ci = mx.concatenate([e[6] for e in parsed if e[6] is not None], axis=1)
+            cpos = mx.concatenate(
+                _normalize_qsa_position_states(
+                    [e[7] for e in parsed if e[7] is not None]
+                ),
+                axis=2,
+            )
+            return {
+                "keys": kv_cat[0],
+                "values": kv_cat[3],
+                "index_keys": ci,
+                "index_position_ids": cpos,
+                "states": (*kv_cat, ci, cpos),
+                "cache_type": self.cache_type.value,
+            }
+        raise ValueError(
+            f"Cannot concatenate mixed native/legacy quantized QSA arities: {sorted(arities)}"
+        )
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        elements = tuple(elements)
+        if len(elements) not in (7, 8, 9):
+            return super().deserialize_state(elements, meta_state)
+        del meta_state
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            from mlx_vlm.models.qwen4_exp.language import QSAQuantizedKVCache
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Qwen4 QSAQuantizedKVCache unavailable: %s", exc)
+            return None
+
+        seq_len = self._validate_native_quantized_state(elements)
+        k_w, k_s, k_b, v_w, v_s, v_b = elements[:6]
+        if k_w is None:
+            return QSAQuantizedKVCache(group_size=64, bits=4)
+        # Qwen4 QSA head_dim is 256; derive exact (group_size, bits) from tensor widths.
+        n_groups = int(k_s.shape[-1])
+        packed_dim = int(k_w.shape[-1])
+        head_dim = 256
+        if n_groups <= 0 or head_dim % n_groups != 0:
+            raise ValueError(f"Unsupported QSA quantized group count: {n_groups}")
+        group_size = head_dim // n_groups
+        if (packed_dim * 32) % head_dim != 0:
+            raise ValueError(f"Unsupported QSA quantized packed width: {packed_dim}")
+        bits = (packed_dim * 32) // head_dim
+        if bits not in (2, 3, 4, 8):
+            raise ValueError(f"Unsupported QSA quantized bit width: {bits}")
+
+        cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
+        cache.keys = (k_w, k_s, k_b)
+        cache.values = (v_w, v_s, v_b)
+        cache.offset = seq_len
+        cache._geometric_capacity_managed = False
+        if len(elements) == 7:
+            cache._restore_pooled_indexer_state(elements[6], offset=seq_len, ratio=4)
+        elif len(elements) == 9:
+            pooled, tail_k, tail_p = elements[6], elements[7], elements[8]
+            rem = seq_len - int(pooled.shape[1]) * 4
+            tk = tail_k[:, -rem:, :] if rem > 0 else None
+            tp = _deserialize_qsa_positions(tail_p[:, :, -rem:]) if rem > 0 else None
+            cache._restore_pooled_indexer_state(
+                pooled,
+                offset=seq_len,
+                ratio=4,
+                tail_keys=tk,
+                tail_positions=tp,
+            )
+        else:
+            cache._restore_indexer_state(
+                elements[6], _deserialize_qsa_positions(elements[7])
+            )
+        return cache
 
 
 class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):

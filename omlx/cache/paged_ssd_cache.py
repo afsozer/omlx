@@ -454,6 +454,11 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    if os.environ.get("OMLX_QSA_NATIVE_APC", "1") != "0" and any(
+        type(module).__module__.endswith(".qwen4_exp.language")
+        for module in modules
+    ):
+        revisions.add("qsa-native-q4-1")
     return ",".join(sorted(revisions)) or None
 
 

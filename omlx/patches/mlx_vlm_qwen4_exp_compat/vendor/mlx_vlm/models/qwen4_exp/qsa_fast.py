@@ -1795,7 +1795,8 @@ def _nax_sparse_gqa_attention(
         or q_offset < 0
     ):
         return None
-    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
+    min_rows = 3 if _is_quantized_kv(keys) else _NATIVE_MAIN_MIN_ROWS
+    if queries.shape[2] < min_rows or not qsa_nax.nax_available():
         return None
 
     if _is_quantized_kv(keys):
@@ -2175,7 +2176,7 @@ def contiguous_causal_gathered_qsa(
         and head_dim == 256
         and num_key_value_heads == 2
         and min(max_blocks, block_budget) == 512
-        and query_tokens >= _NATIVE_MAIN_MIN_ROWS
+        and query_tokens >= 3
         and qsa_nax.nax_available()
     )
     # When direct in-register affine-4 NAX is active, skip whole-layer BF16 KV

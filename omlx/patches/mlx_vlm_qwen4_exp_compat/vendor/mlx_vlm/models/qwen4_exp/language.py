@@ -682,22 +682,70 @@ class _QSAIndexerCache:
 
     def _trim_indexer(self, length: int):
         new_offset = min(self._index_offset, max(0, int(length)))
-        self._index_offset = new_offset
         if self._pooled_index_keys is not None and self._pooled_index_ratio:
             ratio = self._pooled_index_ratio
+            if new_offset < self._index_base_offset:
+                if new_offset % ratio != 0:
+                    raise ValueError(
+                        f"Cannot trim compacted QSA indexer past base={self._index_base_offset} "
+                        f"to unaligned offset={new_offset} (compress_ratio={ratio})"
+                    )
+                self._index_offset = new_offset
+                self._pooled_index_offset = new_offset // ratio
+                self._index_keys = None
+                self._index_position_ids = None
+                self._index_base_offset = new_offset
+                self._index_capacity_managed = False
+                return
+            self._index_offset = new_offset
             self._pooled_index_offset = min(
                 self._pooled_index_offset,
                 new_offset // ratio,
             )
-            if new_offset < self._index_base_offset:
-                # Trimmed past the 32-token raw rollback window: drop stale raw
-                # tail and anchor base at the remaining intact pooled prefix.
-                self._index_keys = None
-                self._index_position_ids = None
-                self._index_base_offset = self._pooled_index_offset * ratio
-                self._index_capacity_managed = False
         else:
+            self._index_offset = new_offset
             self._invalidate_pooled_indexer()
+
+    def _seed_batch_indexer(self, batch: "BatchQSAKVCache", pad: int) -> None:
+        """Populate ``batch`` indexer buffers and ``_BatchPooledBank`` from singleton state."""
+        total = int(self._index_offset)
+        if total <= 0:
+            return
+        base = int(self._index_base_offset)
+        local_len = total - base
+        left_pad = pad + base
+        if self._index_keys is not None and local_len > 0:
+            ik = self._index_keys[:, :local_len]
+            pos = self._index_position_ids[..., :local_len]
+        elif self._pooled_index_keys is not None:
+            ik = mx.zeros(
+                (1, 0, self._pooled_index_keys.shape[-1]),
+                dtype=self._pooled_index_keys.dtype,
+            )
+            pos = mx.zeros((1, 0), dtype=mx.int32)
+        else:
+            return
+        if left_pad:
+            ik = mx.pad(ik, [(0, 0), (left_pad, 0), (0, 0)])
+            pos = mx.pad(
+                pos,
+                [(0, 0), (0, 0), (left_pad, 0)] if pos.ndim == 3 else [(0, 0), (left_pad, 0)],
+            )
+        batch.index_keys = ik
+        batch.index_position_ids = pos
+        batch.index_offset = int(ik.shape[1])
+        if (
+            self._pooled_index_keys is not None
+            and self._pooled_index_offset > 0
+            and self._pooled_index_ratio
+        ):
+            bank = _BatchPooledBank(1, self._pooled_index_ratio, self._pooled_index_tag)
+            bank.keys = mx.contiguous(
+                self._pooled_index_keys[:, : self._pooled_index_offset]
+            )
+            bank.blocks = [int(self._pooled_index_offset)]
+            bank.tokens = [total]
+            batch._pooled_bank = bank
 
     @property
     def indexer_nbytes(self):
@@ -751,8 +799,8 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     def trim(self, n):
         n = min(self.offset, n)
+        self._trim_indexer(self.offset - n)
         super().trim(n)
-        self._trim_indexer(self.offset)
         return n
 
     def extract(self, idx):
@@ -789,7 +837,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         batch = BatchQSAKVCache(left_padding)
         padding = mx.array(left_padding)
         batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
-        if self.empty() and self.index_keys is None:
+        if self.empty() and self._index_offset == 0 and self.index_keys is None:
             return batch
         if padding.size != 1:
             raise ValueError(
@@ -808,22 +856,7 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
-        if self.index_keys is not None:
-            index_keys = self.index_keys[:, : self.offset]
-            positions = self.index_position_ids[..., : self.offset]
-            if pad:
-                index_keys = mx.pad(index_keys, [(0, 0), (pad, 0), (0, 0)])
-                positions = mx.pad(
-                    positions,
-                    (
-                        [(0, 0), (0, 0), (pad, 0)]
-                        if positions.ndim == 3
-                        else [(0, 0), (pad, 0)]
-                    ),
-                )
-            batch.index_keys = index_keys
-            batch.index_position_ids = positions
-            batch.index_offset = index_keys.shape[1]
+        self._seed_batch_indexer(batch, pad)
         return batch
 
     @classmethod
@@ -911,11 +944,14 @@ class _BatchPooledBank:
         self.tag = None if tag is None else weakref.ref(tag)
 
     def owned_by(self, rows: int, ratio: int, tag: Any) -> bool:
-        return (
-            len(self.blocks) == rows
-            and self.ratio == ratio
-            and (self.tag is None if tag is None else self.tag is not None and self.tag() is tag)
-        )
+        if len(self.blocks) != rows or self.ratio != ratio:
+            return False
+        if self.tag is None:
+            if tag is not None and self.keys is not None:
+                self.tag = weakref.ref(tag)
+                return True
+            return tag is None
+        return tag is not None and self.tag() is tag
 
     def drop_tail(self, row: int, tokens: int) -> None:
         """Row ``row`` lost its last ``tokens`` tokens; keep only intact blocks."""
@@ -1292,11 +1328,15 @@ class BatchQSAKVCache:
 
     @staticmethod
     def _pad_index(cache, target, sample_keys, sample_positions):
-        length = (
-            0
-            if cache.index_keys is None
-            else getattr(cache, "index_offset", cache.index_keys.shape[1])
-        )
+        base = int(getattr(cache, "_index_base_offset", 0) or 0)
+        if hasattr(cache, "_index_offset") and not isinstance(cache, BatchQSAKVCache):
+            length = int(cache._index_offset)
+        else:
+            length = (
+                0
+                if cache.index_keys is None
+                else getattr(cache, "index_offset", cache.index_keys.shape[1])
+            )
         if isinstance(length, mx.array):
             if length.size != 1:
                 raise ValueError(
@@ -1305,8 +1345,9 @@ class BatchQSAKVCache:
             length = int(length.item())
         else:
             length = int(length)
-        left = target - length
-        if cache.index_keys is None:
+        local_len = max(0, length - base)
+        left = (target - length) + base
+        if cache.index_keys is None or local_len == 0:
             offset = cache.offset
             batch_size = offset.shape[0] if isinstance(offset, mx.array) else 1
             keys = mx.zeros(
@@ -1323,8 +1364,8 @@ class BatchQSAKVCache:
                     (batch_size, 0), dtype=sample_positions.dtype
                 )
         else:
-            keys = cache.index_keys[:, :length]
-            positions = cache.index_position_ids[..., :length]
+            keys = cache.index_keys[:, :local_len]
+            positions = cache.index_position_ids[..., :local_len]
             # Widen 2-D text positions to the join's widest rank before
             # padding (#3294 item 2): the runtime update path already
             # broadcasts text up to MRoPE in _append_indexer_positions; joins
@@ -1456,19 +1497,58 @@ class BatchQSAKVCache:
             padding = int(self.left_padding[idx].item())
             if padding >= self.index_offset and cache.keys is None:
                 return cache
-            cache.index_keys = mx.contiguous(
-                self.index_keys[idx : idx + 1, padding : self.index_offset]
-            )
-            if self.index_position_ids.ndim == 3:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[
-                        :, idx : idx + 1, padding : self.index_offset
-                    ]
+            total = self.index_offset - padding
+            bank = self._pooled_bank
+            if bank is not None and bank.keys is not None and bank.blocks[idx] > 0:
+                b = int(bank.blocks[idx])
+                ratio = int(bank.ratio)
+                # Preserve pooled prefix and only copy the raw tail after pooled blocks
+                # (plus up to 32 tokens when not compacted) so compacted rows never copy
+                # zero-padded prefixes back into singleton caches.
+                base = b * ratio
+                tail_start = padding + base
+                if tail_start < self.index_offset:
+                    tk = mx.contiguous(
+                        self.index_keys[idx : idx + 1, tail_start : self.index_offset]
+                    )
+                    if self.index_position_ids.ndim == 3:
+                        tp = mx.contiguous(
+                            self.index_position_ids[
+                                :, idx : idx + 1, tail_start : self.index_offset
+                            ]
+                        )
+                    else:
+                        tp = mx.contiguous(
+                            self.index_position_ids[
+                                idx : idx + 1, tail_start : self.index_offset
+                            ]
+                        )
+                else:
+                    tk, tp = None, None
+                cache._restore_pooled_indexer_state(
+                    mx.contiguous(bank.keys[idx : idx + 1, :b]),
+                    offset=total,
+                    ratio=ratio,
+                    tail_keys=tk,
+                    tail_positions=tp,
+                )
+                cache._pooled_index_tag = (
+                    bank.tag() if bank.tag is not None else None
                 )
             else:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1, padding : self.index_offset]
+                cache.index_keys = mx.contiguous(
+                    self.index_keys[idx : idx + 1, padding : self.index_offset]
                 )
+                if self.index_position_ids.ndim == 3:
+                    cache.index_position_ids = mx.contiguous(
+                        self.index_position_ids[
+                            :, idx : idx + 1, padding : self.index_offset
+                        ]
+                    )
+                else:
+                    cache.index_position_ids = mx.contiguous(
+                        self.index_position_ids[idx : idx + 1, padding : self.index_offset]
+                    )
         return cache
 
     @classmethod
@@ -1531,36 +1611,48 @@ class BatchQSAKVCache:
             elif kv_length > kv_cap:
                 raise ValueError("QSA cache offset exceeds its KV storage")
 
-            if (row.index_keys is None) != (row.index_position_ids is None):
-                raise ValueError("QSA raw keys and positions must be merged together")
-            index_length = 0 if row.index_keys is None else row.index_keys.shape[1]
-            if row.index_position_ids is not None and (
-                row.index_position_ids.ndim not in {2, 3}
-                or row.index_position_ids.shape[-1] != index_length
-            ):
-                raise ValueError("QSA raw keys and positions are misaligned")
-            if index_length != kv_length:
+            if not row.has_aligned_indexer(kv_length):
+                index_length = int(getattr(row, "_index_offset", 0))
                 raise ValueError(
                     "QSA merge requires aligned KV and indexer lengths, got "
                     f"kv={kv_length} and indexer={index_length}"
                 )
-            lengths.append(index_length)
+            lengths.append(kv_length)
 
         out, out.kv_cache = cls._build_merged_batch(rows)
         row_flags = [getattr(row, "_loop_cd_thinking", None) for row in rows]
         if any(flag is not None for flag in row_flags):
             out._loop_cd_thinking = row_flags
-        sample = next((row for row in rows if row.index_keys is not None), None)
-        if sample is None:
+        has_any_indexer = any(
+            row.index_keys is not None
+            or (row._pooled_index_keys is not None and row._pooled_index_offset > 0)
+            for row in rows
+        )
+        if not has_any_indexer:
             return out
-        # Pick the widest position rank across every cache, not the first
-        # non-None sample (#3294 item 2): promotion only widens, so a 2-D
-        # first sample would strand a 3-D row at concatenate time.
-        widest_positions = sample.index_position_ids
-        for row in rows:
-            pos = row.index_position_ids
-            if pos is not None and pos.ndim > widest_positions.ndim:
-                widest_positions = pos
+        raw_sample = next((row for row in rows if row.index_keys is not None), None)
+        pooled_sample = next(
+            (
+                row
+                for row in rows
+                if row._pooled_index_keys is not None and row._pooled_index_offset > 0
+            ),
+            None,
+        )
+        if raw_sample is not None:
+            sample_keys = raw_sample.index_keys
+            widest_positions = raw_sample.index_position_ids
+            for row in rows:
+                pos = row.index_position_ids
+                if pos is not None and pos.ndim > widest_positions.ndim:
+                    widest_positions = pos
+        else:
+            assert pooled_sample is not None
+            sample_keys = mx.zeros(
+                (1, 0, pooled_sample._pooled_index_keys.shape[-1]),
+                dtype=pooled_sample._pooled_index_keys.dtype,
+            )
+            widest_positions = mx.zeros((1, 0), dtype=mx.int32)
         target = out.kv_cache.size()
         if target != max(lengths):
             raise ValueError(
@@ -1571,7 +1663,7 @@ class BatchQSAKVCache:
             cls._pad_index(
                 row,
                 target,
-                sample.index_keys,
+                sample_keys,
                 widest_positions,
             )
             for row in rows
@@ -1582,6 +1674,45 @@ class BatchQSAKVCache:
             [row[1] for row in padded_rows], axis=position_axis
         )
         out.index_offset = target
+        if pooled_sample is not None:
+            ratio = int(pooled_sample._pooled_index_ratio or 4)
+            tags = {
+                id(row._pooled_index_tag): row._pooled_index_tag
+                for row in rows
+                if row._pooled_index_tag is not None
+            }
+            shared_tag = next(iter(tags.values())) if len(tags) == 1 else None
+            max_blocks = max(
+                int(row._pooled_index_offset)
+                if row._pooled_index_keys is not None
+                and row._pooled_index_ratio == ratio
+                else 0
+                for row in rows
+            )
+            if max_blocks > 0:
+                bank = _BatchPooledBank(len(rows), ratio, shared_tag)
+                bank_rows = []
+                for idx_r, row in enumerate(rows):
+                    b = (
+                        int(row._pooled_index_offset)
+                        if row._pooled_index_keys is not None
+                        and row._pooled_index_ratio == ratio
+                        else 0
+                    )
+                    bank.blocks[idx_r] = b
+                    bank.tokens[idx_r] = int(row._index_offset)
+                    if b > 0:
+                        pk = row._pooled_index_keys[:, :b]
+                        if b < max_blocks:
+                            pk = mx.pad(pk, [(0, 0), (0, max_blocks - b), (0, 0)])
+                    else:
+                        pk = mx.zeros(
+                            (1, max_blocks, pooled_sample._pooled_index_keys.shape[-1]),
+                            dtype=pooled_sample._pooled_index_keys.dtype,
+                        )
+                    bank_rows.append(pk)
+                bank.keys = mx.concatenate(bank_rows, axis=0)
+                out._pooled_bank = bank
         return out
 
     def size(self):
@@ -1665,7 +1796,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         )
         padding = mx.array(left_padding)
         batch._loop_cd_thinking = [self._loop_cd_thinking] * int(padding.size)
-        if self.empty() and self.index_keys is None:
+        if self.empty() and self._index_offset == 0 and self.index_keys is None:
             return batch
         if padding.size != 1:
             raise ValueError(
@@ -1685,20 +1816,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
-        if self.index_keys is not None:
-            ik = self.index_keys[:, : self.offset]
-            pos = self.index_position_ids[..., : self.offset]
-            if pad:
-                ik = mx.pad(ik, [(0, 0), (pad, 0), (0, 0)])
-                pos = mx.pad(
-                    pos,
-                    [(0, 0), (0, 0), (pad, 0)] if pos.ndim == 3 else [(0, 0), (pad, 0)],
-                )
-            batch.index_keys, batch.index_position_ids, batch.index_offset = (
-                ik,
-                pos,
-                ik.shape[1],
-            )
+        self._seed_batch_indexer(batch, pad)
         return batch
 
     @classmethod
@@ -1761,8 +1879,8 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 
     def trim(self, n):
         n = min(self.offset, n)
+        self._trim_indexer(self.offset - n)
         super().trim(n)
-        self._trim_indexer(self.offset)
         return n
 
     def extract(self, idx):

@@ -406,7 +406,7 @@ def load_dflash_drafter(
     if inkling2_target:
         model.lm_head = language_model.lm_head
     if quant_enabled:
-        draft_head_bits = int(os.environ.get("OMLX_DFLASH_LM_HEAD_BITS", "4"))
+        draft_head_bits = int(os.environ.get("OMLX_DFLASH_LM_HEAD_BITS", "0"))
         if draft_head_bits > 0:
             _quantize_draft_lm_head(
                 model, bits=draft_head_bits, group_size=quant_group_size
