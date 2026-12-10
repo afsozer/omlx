@@ -42,8 +42,16 @@ def _custom_kernel_build_kwargs() -> dict:
     attention = f"{root}/attention/csrc"
     lowbit = f"{root}/lowbit/csrc"
     oqh = f"{root}/oqh/csrc"
+    ple = f"{root}/ple_staging"
     quant = f"{root}/quant_matmul/csrc"
     sparse = f"{root}/sparse_index/csrc"
+
+    class _MixedBuildExtension(extension.BuildExtension):
+        def build_extension(self, ext):
+            if isinstance(ext, extension.CMakeExtension):
+                extension.CMakeBuild.build_extension(self, ext)
+                return
+            super().build_extension(ext)
 
     quant_libraries = [
         extension.MetalLibrary(
@@ -175,9 +183,13 @@ def _custom_kernel_build_kwargs() -> dict:
                     ),
                 ],
             ),
+            extension.CMakeExtension(
+                "omlx.custom_kernels.ple_staging._ext",
+                sourcedir=ple,
+            ),
         ],
         "cmdclass": {
-            "build_ext": extension.BuildExtension.with_options(generate_stubs=False),
+            "build_ext": _MixedBuildExtension.with_options(generate_stubs=False),
         },
     }
 

@@ -262,6 +262,7 @@ include = ["omlx*"]
 "omlx.custom_kernels.attention" = ["*.metallib", "*.so"]
 "omlx.custom_kernels.lowbit" = ["*.metallib", "*.so"]
 "omlx.custom_kernels.oqh" = ["*.metallib", "*.so"]
+"omlx.custom_kernels.ple_staging" = ["*.so"]
 "omlx.custom_kernels.quant_matmul" = ["*.metallib", "*.so"]
 "omlx.custom_kernels.sparse_index" = ["*.metallib", "*.so"]
 
