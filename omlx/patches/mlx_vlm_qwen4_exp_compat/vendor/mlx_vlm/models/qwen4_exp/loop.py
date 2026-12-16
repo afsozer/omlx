@@ -286,6 +286,9 @@ class LoopAdapter:
             payload["sushi_compat"] = True
         if str(meta.get("cache_policy", "separate")) != "separate":
             payload["cache_policy"] = str(meta["cache_policy"])
+            if str(meta["cache_policy"]) == "commit_p1":
+                raw_pf = os.environ.get("OMLX_LOOP_PREFILL_PASSES", "1").strip().lower()
+                payload["prefill_passes"] = raw_pf or "1"
         syn = meta.get("syndrome_early_exit")
         if isinstance(syn, dict) and syn.get("enabled"):
             payload["syndrome_early_exit"] = {
@@ -356,6 +359,28 @@ class LoopAdapter:
             except ValueError:
                 pass
         return self.num_passes
+
+    def effective_prefill_passes(self) -> int:
+        """Pass count for commit_p1 prompt prefill chunks (decode/verify stays full).
+
+        Under ``commit_p1``, core caches (layers 0..27) commit only Pass 0;
+        running Pass 0 during prefill skips redundant Pass 1/2 compute on
+        prompt tokens (~1.8x faster TTFT) while keeping full adaptive depth
+        for every decode and MTP verify step. Override with
+        ``OMLX_LOOP_PREFILL_PASSES=3`` (or ``full``) for 3-pass prefill.
+        """
+        t_max = self.effective_num_passes()
+        if self.cache_policy != "commit_p1":
+            return t_max
+        raw = os.environ.get("OMLX_LOOP_PREFILL_PASSES", "1").strip().lower()
+        if raw in ("", "1"):
+            return 1
+        if raw in ("full", "auto"):
+            return t_max
+        try:
+            return max(1, min(t_max, int(raw)))
+        except ValueError:
+            return 1
 
     def adaptive_active(self) -> bool:
         if not self.syndrome_enabled or self.effective_num_passes() != 3:

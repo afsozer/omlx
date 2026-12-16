@@ -7584,7 +7584,6 @@ class Qwen4ExpModel(nn.Module):
         with optional 4-stream HC pairwise unit-residual syndrome early exit."""
         loop = self.loop
         cs, ce = loop.core_start, loop.core_end
-        T = loop.effective_num_passes()
         n_core = ce - cs
         prelude, core, coda = (
             self.layers[:cs],
@@ -7628,6 +7627,12 @@ class Qwen4ExpModel(nn.Module):
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
         B, L, _ = hidden_states.shape
+        is_prefill = (not target_verify) and (L > 1)
+        T = (
+            loop.effective_prefill_passes()
+            if is_prefill
+            else loop.effective_num_passes()
+        )
         row_exact = (
             target_verify
             and _row_exact_verify_armed()
@@ -7712,7 +7717,8 @@ class Qwen4ExpModel(nn.Module):
             s_penultimate = s_0
 
             if T <= 1:
-                loop.record_stats(p1=B * L, p2=0, p3=0)
+                if not is_prefill:
+                    loop.record_stats(p1=B * L, p2=0, p3=0)
             elif B == 1 and (L == 1 or target_verify):
                 # --- Fast decode (L=1) & per-row sparse MTP verify (L=2..16) ---
                 # Pre-build gathered QSA snapshots lazily (empty when <=2048 dense)
