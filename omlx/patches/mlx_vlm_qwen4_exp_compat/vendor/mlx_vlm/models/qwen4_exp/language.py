@@ -237,7 +237,13 @@ def configure_loop_runtime(
     _LOOP_ADAPTER_PATH = None
     _LOOP_CD_OMEGA_OVERRIDE = None
     _LOOP_CD_REF_OVERRIDE = None
-    model_dir = Path(model_path).expanduser().resolve()
+    override = os.environ.get("OMLX_LOOP_ADAPTER_PATH", "").strip()
+    if override:
+        if override.lower() in ("none", "off", "0", "false"):
+            return None
+        model_dir = Path(override).expanduser().resolve()
+    else:
+        model_dir = Path(model_path).expanduser().resolve()
     if (
         (model_dir / "loop_adapter_mlx.safetensors").is_file()
         and (model_dir / "loop_adapter_mlx.json").is_file()
@@ -559,7 +565,8 @@ class _QSAIndexerCache:
     def _compact_raw_indexer(self, compress_ratio: int, complete_blocks: int) -> None:
         """Drop raw indexer keys already pooled beyond the 32-token rollback margin."""
         if (
-            self._index_keys is None
+            getattr(self, "_commit_p1_hold_compact", False)
+            or self._index_keys is None
             or self._index_position_ids is None
             or os.environ.get("OMLX_QSA_COMPACT_INDEXER", "1") == "0"
         ):
@@ -3460,6 +3467,268 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_embeddings=position_embeddings,
         )
 
+    def can_shadow_commit_p1_dense(self, cache: Optional[Any], end_off: int) -> bool:
+        """True when Pass-1/2 can attend directly to Pass-0 KV without mutating ``cache``."""
+        return (
+            type(cache).__name__ in ("QSAKVCache", "QSAQuantizedKVCache")
+            and isinstance(cache.offset, int)
+            and cache.offset == end_off
+            and cache.keys is not None
+            and (cache._index_offset // self.indexer.compress_ratio)
+            <= self.indexer.block_topk
+        )
+
+    def shadow_commit_p1_dense_forward(
+        self,
+        x: mx.array,
+        cache: QSAKVCache | QSAQuantizedKVCache,
+        pre_off: int,
+        total_len: int,
+        active_rows: list[int],
+        position_ids: Optional[mx.array],
+        target_verify: bool,
+    ) -> mx.array:
+        """Zero-mutation batched Pass-1/2 attention over Pass-0 anchor KV.
+
+        Projects ``q/k/v/o`` ONCE for all ``k_act`` active rows and evaluates
+        every row's exact L=1 Pass-0 causal prefix + its own ephemeral K/V in
+        a single ``scaled_dot_product_attention`` launch.
+        """
+        k_act = len(active_rows)
+        end_off = pre_off + total_len
+        use_tv = target_verify and k_act > 1
+        q_proj_out, keys_new, values_new = (
+            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+            if use_tv
+            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+        )
+        if position_ids is None:
+            pos_1d = mx.array([pre_off + r for r in active_rows], dtype=mx.int32)
+            rope_pos = mx.broadcast_to(pos_1d[None, None, :], (3, 1, k_act))
+        else:
+            idx_arr = mx.array(active_rows, dtype=mx.int32)
+            rope_pos = mx.take(position_ids, idx_arr, axis=-1)
+
+        if self._prep_ready(q_proj_out, rope_pos.ndim):
+            _, gate = mx.split(
+                q_proj_out.reshape(1, k_act, self.num_attention_heads, -1),
+                2,
+                axis=-1,
+            )
+            gate = gate.reshape(1, k_act, -1)
+            values_new = values_new.reshape(
+                1, k_act, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            queries, keys_new = self._prep_qk(
+                q_proj_out.reshape(k_act, -1),
+                keys_new.reshape(k_act, -1),
+                rope_pos,
+            )
+        else:
+            queries, keys_new, values_new, gate, _ = super()._prepare_projected_qkv(
+                q_proj_out, keys_new, values_new, None, rope_pos, None, None
+            )
+        if isinstance(cache.keys, tuple):
+            k_q, k_s, k_b = (p[..., :end_off, :] for p in cache.keys)
+            v_q, v_s, v_b = (p[..., :end_off, :] for p in cache.values)
+            k_hist = mx.dequantize(
+                k_q,
+                k_s,
+                k_b,
+                group_size=cache.group_size,
+                bits=cache.bits,
+                dtype=queries.dtype,
+            )
+            v_hist = mx.dequantize(
+                v_q,
+                v_s,
+                v_b,
+                group_size=cache.group_size,
+                bits=cache.bits,
+                dtype=queries.dtype,
+            )
+        else:
+            k_hist = cache.keys[..., :end_off, :]
+            v_hist = cache.values[..., :end_off, :]
+
+        k_ext = mx.concatenate([k_hist, keys_new], axis=2)
+        v_ext = mx.concatenate([v_hist, values_new], axis=2)
+
+        cols = mx.arange(end_off + k_act, dtype=mx.int32)[None, :]
+        row_cut = mx.array(
+            [pre_off + r for r in active_rows], dtype=mx.int32
+        )[:, None]
+        self_col = (end_off + mx.arange(k_act, dtype=mx.int32))[:, None]
+        attn_mask = mx.logical_or(cols < row_cut, cols == self_col)[None, None, :, :]
+
+        output = mx.fast.scaled_dot_product_attention(
+            queries, k_ext, v_ext, scale=self.scale, mask=attn_mask
+        )
+        output = output.transpose(0, 2, 1, 3).reshape(1, k_act, -1)
+        gated = output * mx.sigmoid(gate)
+        return (
+            _target_verify_linear(self.o_proj, gated)
+            if use_tv
+            else self.o_proj(gated)
+        )
+
+    def can_shadow_commit_p1_gathered(self, cache: Optional[Any], end_off: int) -> bool:
+        """True when Pass-1/2 beyond dense budget can use batched projections + gathered QSA."""
+        return (
+            type(cache).__name__ in ("QSAKVCache", "QSAQuantizedKVCache")
+            and isinstance(cache.offset, int)
+            and cache.offset == end_off
+            and cache.keys is not None
+            and cache.has_aligned_indexer(end_off)
+            and ((cache._index_offset) // self.indexer.compress_ratio)
+            > self.indexer.block_topk
+        )
+
+    def shadow_commit_p1_gathered_forward(
+        self,
+        x: mx.array,
+        cache: QSAKVCache | QSAQuantizedKVCache,
+        snap: Any,
+        pre_off: int,
+        total_len: int,
+        active_rows: list[int],
+        position_ids: Optional[mx.array],
+        target_verify: bool,
+    ) -> mx.array:
+        """Batched-projection Pass-1/2 gathered QSA over Pass-0 anchor KV (>2048 ctx).
+
+        Projects ``q/k/v/index_qk/o`` ONCE for all ``k_act`` active rows, scores
+        all active rows against Pass-0's already-pooled indexer bank in one call,
+        and runs ``contiguous_causal_gathered_qsa_decode`` per active row while
+        restoring each single KV slot from ``snap`` (indexer untouched).
+        """
+        k_act = len(active_rows)
+        use_tv = target_verify and k_act > 1
+        q_proj_out, keys_new, values_new = (
+            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+            if use_tv
+            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+        )
+        if position_ids is None:
+            pos_1d = mx.array([pre_off + r for r in active_rows], dtype=mx.int32)
+            text_pos = pos_1d[None, :]
+            rope_pos = mx.broadcast_to(pos_1d[None, None, :], (3, 1, k_act))
+        else:
+            idx_arr = mx.array(active_rows, dtype=mx.int32)
+            rope_pos = mx.take(position_ids, idx_arr, axis=-1)
+            text_pos = rope_pos[0] if rope_pos.ndim == 3 else rope_pos
+
+        if self._prep_ready(q_proj_out, rope_pos.ndim):
+            _, gate = mx.split(
+                q_proj_out.reshape(1, k_act, self.num_attention_heads, -1),
+                2,
+                axis=-1,
+            )
+            gate = gate.reshape(1, k_act, -1)
+            values_new = values_new.reshape(
+                1, k_act, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            queries, keys_new = self._prep_qk(
+                q_proj_out.reshape(k_act, -1),
+                keys_new.reshape(k_act, -1),
+                rope_pos,
+            )
+        else:
+            queries, keys_new, values_new, gate, _ = super()._prepare_projected_qkv(
+                q_proj_out, keys_new, values_new, None, rope_pos, None, None
+            )
+
+        indexer = self.indexer
+        projected = (
+            _target_verify_linear(indexer.index_qk_proj, x)
+            if use_tv
+            else indexer.index_qk_proj(x)
+        ).reshape(1, k_act, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
+        index_queries = indexer.q_layernorm(
+            projected[:, :, : indexer.n_heads]
+        ).transpose(0, 2, 1, 3)
+        index_queries = indexer._apply_rope(index_queries, text_pos).transpose(
+            0, 2, 1, 3
+        )
+
+        ratio = indexer.compress_ratio
+        bank = cache.pooled_indexer_keys(
+            ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
+        grouped_scores = _portable_indexer_head_scores(
+            index_queries, bank, indexer.head_dim
+        )
+
+        quantized_cache = isinstance(cache.keys, tuple)
+        kv_group_size = cache.group_size if quantized_cache else None
+        kv_bits = cache.bits if quantized_cache else None
+        if quantized_cache:
+            q_k_new = mx.quantize(keys_new, group_size=kv_group_size, bits=kv_bits)
+            q_v_new = mx.quantize(values_new, group_size=kv_group_size, bits=kv_bits)
+        else:
+            q_k_new = keys_new
+            q_v_new = values_new
+
+        outputs = []
+        for pos_i, r in enumerate(active_rows):
+            slot = pre_off + r
+            key_tokens = slot + 1
+            if quantized_cache:
+                for p_buf, p_new in zip(cache.keys, q_k_new):
+                    p_buf[..., slot : slot + 1, :] = p_new[..., pos_i : pos_i + 1, :]
+                for p_buf, p_new in zip(cache.values, q_v_new):
+                    p_buf[..., slot : slot + 1, :] = p_new[..., pos_i : pos_i + 1, :]
+                row_keys = tuple(p[..., :key_tokens, :] for p in cache.keys)
+                row_values = tuple(p[..., :key_tokens, :] for p in cache.values)
+            else:
+                cache.keys[..., slot : slot + 1, :] = q_k_new[..., pos_i : pos_i + 1, :]
+                cache.values[..., slot : slot + 1, :] = q_v_new[..., pos_i : pos_i + 1, :]
+                row_keys = cache.keys[..., :key_tokens, :]
+                row_values = cache.values[..., :key_tokens, :]
+
+            row_q = mx.contiguous(queries[:, :, pos_i : pos_i + 1])
+            complete = min(int(bank.shape[1]), key_tokens // ratio)
+            if complete > indexer.block_topk:
+                out_i = contiguous_causal_gathered_qsa_decode(
+                    row_q,
+                    row_keys,
+                    row_values,
+                    index_queries[:, pos_i : pos_i + 1],
+                    bank[:, :complete],
+                    num_query_heads=self.num_attention_heads,
+                    num_key_value_heads=self.num_key_value_heads,
+                    head_dim=self.head_dim,
+                    indexer_head_dim=indexer.head_dim,
+                    compress_ratio=ratio,
+                    token_budget=indexer.token_budget,
+                    head_scores=grouped_scores[:, pos_i : pos_i + 1, :, :complete],
+                    kv_group_size=kv_group_size,
+                    kv_bits=kv_bits,
+                )
+            else:
+                out_i = q35_language.scaled_dot_product_attention(
+                    row_q,
+                    row_keys,
+                    row_values,
+                    cache=cache,
+                    scale=self.scale,
+                    mask=None,
+                ).transpose(0, 2, 1, 3)
+            snap.restore_kv_row_only(r)
+            outputs.append(out_i)
+
+        output = outputs[0] if k_act == 1 else mx.concatenate(outputs, axis=1)
+        output = output.reshape(1, k_act, -1)
+        gated = output * mx.sigmoid(gate)
+        return (
+            _target_verify_linear(self.o_proj, gated)
+            if use_tv
+            else self.o_proj(gated)
+        )
+
     def _fused_rows(
         self,
         x: mx.array,
@@ -6277,6 +6546,284 @@ class _LoopLoraProj(nn.Module):
         return y if delta is None else y + delta
 
 
+class _CommitP1QSASnap:
+    """Zero-COW tail snapshot/rewind/restore for QSA caches under ``commit_p1``.
+
+    Saves ONLY the ``[pre_offset : end_offset]`` Pass-0 slice (L tokens) into
+    independent contiguous buffers so Pass 1 and Pass 2 can reuse the main
+    cache buffers in-place without triggering full-context copy-on-write, then
+    restores the exact Pass-0 anchor state.
+    """
+
+    __slots__ = (
+        "cache",
+        "is_batch",
+        "pre_off",
+        "end_off",
+        "pre_idx",
+        "end_idx",
+        "pre_pool",
+        "end_pool",
+        "k_tail",
+        "v_tail",
+        "idx_k_tail",
+        "idx_p_tail",
+        "pooled_tail",
+        "pre_offset_arr",
+        "end_offset_arr",
+        "pre_bank_meta",
+        "p1_bank_snap",
+    )
+
+    @staticmethod
+    def record_pre(c: Any):
+        if isinstance(c, BatchQSAKVCache):
+            bank = c._pooled_bank
+            bank_meta = (
+                None
+                if bank is None
+                else (list(bank.blocks), list(bank.tokens))
+            )
+            return (
+                True,
+                int(c.kv_cache._idx),
+                mx.array(c.kv_cache.offset),
+                int(c.index_offset),
+                bank_meta,
+            )
+        c._commit_p1_hold_compact = True
+        return (
+            False,
+            int(c.offset),
+            int(c._index_offset),
+            int(c._pooled_index_offset),
+        )
+
+    @classmethod
+    def capture_p1(cls, c: Any, meta: tuple) -> "_CommitP1QSASnap":
+        s = cls()
+        s.cache = c
+        s.is_batch = bool(meta[0])
+        s.pre_offset_arr = None
+        s.end_offset_arr = None
+        s.pre_bank_meta = None
+        s.p1_bank_snap = None
+        if s.is_batch:
+            _, pre_off, pre_off_arr, pre_idx, bank_meta = meta
+            s.pre_off = pre_off
+            s.end_off = int(c.kv_cache._idx)
+            s.pre_offset_arr = pre_off_arr
+            s.end_offset_arr = mx.array(c.kv_cache.offset)
+            s.pre_idx = pre_idx
+            s.end_idx = int(c.index_offset)
+            s.pre_pool = 0
+            s.end_pool = 0
+            s.pre_bank_meta = bank_meta
+            kv = c.kv_cache
+            if kv.keys is None or s.end_off <= s.pre_off:
+                s.k_tail = s.v_tail = None
+            elif isinstance(kv.keys, tuple):
+                s.k_tail = tuple(
+                    mx.contiguous(p[..., s.pre_off : s.end_off, :]) for p in kv.keys
+                )
+                s.v_tail = tuple(
+                    mx.contiguous(p[..., s.pre_off : s.end_off, :]) for p in kv.values
+                )
+            else:
+                s.k_tail = mx.contiguous(kv.keys[..., s.pre_off : s.end_off, :])
+                s.v_tail = mx.contiguous(kv.values[..., s.pre_off : s.end_off, :])
+            if c._index_keys is not None and s.end_idx > s.pre_idx:
+                s.idx_k_tail = mx.contiguous(c._index_keys[:, s.pre_idx : s.end_idx])
+                s.idx_p_tail = mx.contiguous(
+                    c._index_position_ids[..., s.pre_idx : s.end_idx]
+                )
+            else:
+                s.idx_k_tail = s.idx_p_tail = None
+            s.pooled_tail = None
+            bank = c._pooled_bank
+            if bank is not None:
+                s.p1_bank_snap = (
+                    list(bank.blocks),
+                    list(bank.tokens),
+                    None if bank.keys is None else mx.contiguous(bank.keys),
+                )
+            return s
+
+        _, pre_off, pre_idx, pre_pool = meta
+        s.pre_off = pre_off
+        s.end_off = int(c.offset)
+        s.pre_idx = pre_idx
+        s.end_idx = int(c._index_offset)
+        s.pre_pool = pre_pool
+        s.end_pool = int(c._pooled_index_offset)
+        if c.keys is None or s.end_off <= s.pre_off:
+            s.k_tail = s.v_tail = None
+        elif isinstance(c.keys, tuple):
+            s.k_tail = tuple(
+                mx.contiguous(p[..., s.pre_off : s.end_off, :]) for p in c.keys
+            )
+            s.v_tail = tuple(
+                mx.contiguous(p[..., s.pre_off : s.end_off, :]) for p in c.values
+            )
+        else:
+            s.k_tail = mx.contiguous(c.keys[..., s.pre_off : s.end_off, :])
+            s.v_tail = mx.contiguous(c.values[..., s.pre_off : s.end_off, :])
+        base = int(c._index_base_offset)
+        ls = s.pre_idx - base
+        le = s.end_idx - base
+        if c._index_keys is not None and le > ls:
+            s.idx_k_tail = mx.contiguous(c._index_keys[:, ls:le])
+            s.idx_p_tail = mx.contiguous(c._index_position_ids[..., ls:le])
+        else:
+            s.idx_k_tail = s.idx_p_tail = None
+        if c._pooled_index_keys is not None and s.end_pool > s.pre_pool:
+            s.pooled_tail = mx.contiguous(
+                c._pooled_index_keys[:, s.pre_pool : s.end_pool]
+            )
+        else:
+            s.pooled_tail = None
+        return s
+
+    def tail_arrays(self) -> list[mx.array]:
+        out: list[mx.array] = []
+        for item in (self.k_tail, self.v_tail):
+            if item is None:
+                continue
+            if isinstance(item, tuple):
+                out.extend(item)
+            else:
+                out.append(item)
+        for item in (self.idx_k_tail, self.idx_p_tail, self.pooled_tail):
+            if item is not None:
+                out.append(item)
+        if self.p1_bank_snap is not None and self.p1_bank_snap[2] is not None:
+            out.append(self.p1_bank_snap[2])
+        return out
+
+    def rewind_to_pre(self) -> None:
+        c = self.cache
+        if self.is_batch:
+            c.kv_cache._idx = self.pre_off
+            c.kv_cache.offset = mx.array(self.pre_offset_arr)
+            c.index_offset = self.pre_idx
+            if c._pooled_bank is not None and self.pre_bank_meta is not None:
+                c._pooled_bank.blocks = list(self.pre_bank_meta[0])
+                c._pooled_bank.tokens = list(self.pre_bank_meta[1])
+            elif self.pre_bank_meta is None:
+                c._pooled_bank = None
+            return
+        c.offset = self.pre_off
+        c._index_offset = self.pre_idx
+        if c._pooled_index_keys is not None:
+            c._pooled_index_offset = min(c._pooled_index_offset, self.pre_pool)
+
+    def rewind_to_row(self, r: int) -> None:
+        c = self.cache
+        c.offset = self.pre_off + r
+        c._index_offset = self.pre_idx + r
+        if c._pooled_index_keys is not None and c._pooled_index_ratio:
+            c._pooled_index_offset = min(
+                c._pooled_index_offset, (self.pre_idx + r) // c._pooled_index_ratio
+            )
+
+    def restore_kv_row_only(self, r: int) -> None:
+        c = self.cache
+        s = self.pre_off + r
+        e = s + 1
+        if self.k_tail is not None:
+            if isinstance(c.keys, tuple):
+                for p, t in zip(c.keys, self.k_tail):
+                    p[..., s:e, :] = t[..., r : r + 1, :]
+                for p, t in zip(c.values, self.v_tail):
+                    p[..., s:e, :] = t[..., r : r + 1, :]
+            else:
+                c.keys[..., s:e, :] = self.k_tail[..., r : r + 1, :]
+                c.values[..., s:e, :] = self.v_tail[..., r : r + 1, :]
+
+    def restore_row(self, r: int) -> None:
+        c = self.cache
+        s = self.pre_off + r
+        e = s + 1
+        if self.k_tail is not None:
+            if isinstance(c.keys, tuple):
+                for p, t in zip(c.keys, self.k_tail):
+                    p[..., s:e, :] = t[..., r : r + 1, :]
+                for p, t in zip(c.values, self.v_tail):
+                    p[..., s:e, :] = t[..., r : r + 1, :]
+            else:
+                c.keys[..., s:e, :] = self.k_tail[..., r : r + 1, :]
+                c.values[..., s:e, :] = self.v_tail[..., r : r + 1, :]
+        if self.idx_k_tail is not None and c._index_keys is not None:
+            ls = (self.pre_idx + r) - int(c._index_base_offset)
+            c._index_keys[:, ls : ls + 1] = self.idx_k_tail[:, r : r + 1]
+            c._index_position_ids[..., ls : ls + 1] = self.idx_p_tail[..., r : r + 1]
+        if (
+            self.pooled_tail is not None
+            and c._pooled_index_keys is not None
+            and c._pooled_index_ratio
+        ):
+            ratio = c._pooled_index_ratio
+            b_after = (self.pre_idx + r + 1) // ratio
+            b_before = (self.pre_idx + r) // ratio
+            if b_after > b_before:
+                b = b_after - 1
+                if self.pre_pool <= b < self.end_pool:
+                    off = b - self.pre_pool
+                    c._pooled_index_keys[:, b : b + 1] = self.pooled_tail[
+                        :, off : off + 1
+                    ]
+                    c._pooled_index_offset = max(c._pooled_index_offset, b + 1)
+
+    def restore_all(self) -> None:
+        c = self.cache
+        if self.is_batch:
+            kv = c.kv_cache
+            if self.k_tail is not None and kv.keys is not None:
+                if isinstance(kv.keys, tuple):
+                    for p, t in zip(kv.keys, self.k_tail):
+                        p[..., self.pre_off : self.end_off, :] = t
+                    for p, t in zip(kv.values, self.v_tail):
+                        p[..., self.pre_off : self.end_off, :] = t
+                else:
+                    kv.keys[..., self.pre_off : self.end_off, :] = self.k_tail
+                    kv.values[..., self.pre_off : self.end_off, :] = self.v_tail
+            kv._idx = self.end_off
+            kv.offset = mx.array(self.end_offset_arr)
+            if self.idx_k_tail is not None and c._index_keys is not None:
+                c._index_keys[:, self.pre_idx : self.end_idx] = self.idx_k_tail
+                c._index_position_ids[..., self.pre_idx : self.end_idx] = (
+                    self.idx_p_tail
+                )
+            c.index_offset = self.end_idx
+            if self.p1_bank_snap is not None and c._pooled_bank is not None:
+                c._pooled_bank.blocks = list(self.p1_bank_snap[0])
+                c._pooled_bank.tokens = list(self.p1_bank_snap[1])
+                if self.p1_bank_snap[2] is not None:
+                    c._pooled_bank.keys = self.p1_bank_snap[2]
+            return
+
+        if self.k_tail is not None and c.keys is not None:
+            if isinstance(c.keys, tuple):
+                for p, t in zip(c.keys, self.k_tail):
+                    p[..., self.pre_off : self.end_off, :] = t
+                for p, t in zip(c.values, self.v_tail):
+                    p[..., self.pre_off : self.end_off, :] = t
+            else:
+                c.keys[..., self.pre_off : self.end_off, :] = self.k_tail
+                c.values[..., self.pre_off : self.end_off, :] = self.v_tail
+        c.offset = self.end_off
+        if self.idx_k_tail is not None and c._index_keys is not None:
+            base = int(c._index_base_offset)
+            ls = self.pre_idx - base
+            le = self.end_idx - base
+            c._index_keys[:, ls:le] = self.idx_k_tail
+            c._index_position_ids[..., ls:le] = self.idx_p_tail
+        c._index_offset = self.end_idx
+        if self.pooled_tail is not None and c._pooled_index_keys is not None:
+            c._pooled_index_keys[:, self.pre_pool : self.end_pool] = self.pooled_tail
+            c._pooled_index_offset = self.end_pool
+
+
 class Qwen4ExpModel(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -6498,6 +7045,18 @@ class Qwen4ExpModel(nn.Module):
     ):
         del kwargs
         loop = self.loop
+        if loop.cache_policy == "commit_p1":
+            return self._looped_call_commit_p1(
+                inputs,
+                inputs_embeds,
+                mask,
+                cache,
+                position_ids,
+                capture_layer_ids,
+                hidden_sink,
+                gdn_sink,
+                thinking_mask=thinking_mask,
+            )
         cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
         n_core = ce - cs
         prelude, core, coda = (
@@ -6773,6 +7332,713 @@ class Qwen4ExpModel(nn.Module):
         if hidden_sink is not None and capture_layer_ids == []:
             # Lightning MTP consumes all residual streams before the final
             # mixer. Ordinary layer captures retain their mixed representation.
+            hidden_sink.append(hidden_states)
+
+        if mixed is None:
+            mixed = self.hyper_connection_mixer(
+                hidden_states, target_verify=target_verify
+            )
+        if (
+            draft_capture
+            and captured_by_id is not None
+            and (n_phys - 1) in capture
+        ):
+            captured_by_id[n_phys - 1] = mixed
+        if hidden_sink is not None and captured_by_id is not None:
+            for lid in capture_list:
+                hidden_sink.append(captured_by_id[lid])
+        return mixed
+
+    @staticmethod
+    def _gather_gdn_pre_row_states(
+        layer_cache: Any,
+        pre_gdn_state: list[Any],
+        active_rows: list[int],
+        total_len: int,
+    ) -> Any:
+        """Build an ephemeral ArraysCache stacked across ``active_rows`` from
+        each row's exact Pass-0 pre-step GDN state (zero recomputation)."""
+        spec = getattr(layer_cache, "_speculation", None)
+        records = spec["records"] if spec is not None else {}
+        eph = ArraysCache(size=len(pre_gdn_state))
+        for slot in range(len(pre_gdn_state)):
+            init_arr = pre_gdn_state[slot]
+            rec = records.get(slot)
+            per_row = []
+            sample = None
+            for r in active_rows:
+                if r == 0 or rec is None:
+                    arr = init_arr
+                elif rec[0] == "states":
+                    arr = layer_cache._select_speculative_states(
+                        rec, init_arr, [r], total_len
+                    )
+                elif rec[0] == "deferred":
+                    _, d_start, d_final, d_len, d_resolve = rec
+                    if r >= d_len:
+                        arr = d_final
+                    else:
+                        arr = d_resolve(r)
+                elif rec[0] == "window_pair":
+                    _, prev_w, rows_w, width_w = rec
+                    if r >= width_w:
+                        arr = rows_w[:, r - width_w : r]
+                    else:
+                        arr = mx.concatenate([prev_w[:, r:], rows_w[:, :r]], axis=1)
+                elif rec[0] == "replay":
+                    from omlx.patches.qwen35_gdn_verify_fused import replay_state
+
+                    _, r_start, r_rows, r_len, r_layer, r_final = rec
+                    if r >= r_len:
+                        arr = r_final
+                    else:
+                        arr = replay_state(
+                            r_layer, r_start, r_rows, mx.array([r], dtype=mx.int32)
+                        )
+                else:
+                    arr = layer_cache._select_speculative_window(rec, [r])
+                if arr is not None and sample is None:
+                    sample = arr
+                per_row.append(arr)
+            if sample is None:
+                eph.cache[slot] = None
+            else:
+                filled = [
+                    mx.zeros_like(sample) if a is None else a for a in per_row
+                ]
+                eph.cache[slot] = (
+                    filled[0] if len(filled) == 1 else mx.concatenate(filled, axis=0)
+                )
+        return eph
+
+    def _run_commit_p1_sparse_pass(
+        self,
+        p: int,
+        out: mx.array,
+        m_prev_act: mx.array,
+        core: list[Any],
+        core_caches: list[Any],
+        pre_gdn_states: dict[int, list[Any]],
+        pre_qsa_meta: dict[int, Any],
+        qsa_snaps: dict[int, Any],
+        active_rows: list[int],
+        total_len: int,
+        position_ids: Optional[mx.array],
+        target_verify: bool,
+        eager: bool,
+        defer_write: bool,
+        row_exact: bool,
+        cs: int,
+        n_core: int,
+    ) -> mx.array:
+        """Run one extra core pass (p >= 1) strictly on ``active_rows`` using
+        each row's exact Pass-0 anchor KV and GDN state.
+
+        Produces outputs identical to L=1 autoregressive commit_p1 decode while
+        skipping all early-exited tokens across GDN, QSA, and MoE FFN.
+        """
+        loop = self.loop
+        k_act = len(active_rows)
+        use_tv = target_verify and k_act > 1
+        write = None
+        for index, (layer, layer_cache) in enumerate(zip(core, core_caches)):
+            phys_idx = cs + index
+            if phys_idx in loop.mixer_layers:
+                if write is not None:
+                    out = _hc_write(out, *write)
+                    write = None
+                out = loop.mixer(p, phys_idx, out, m_prev_act, row_exact=row_exact)
+            mixed, hyper_input, injection_weights = layer["attn_hyper_connection"](
+                out, target_verify=use_tv, write=write
+            )
+            if layer.is_linear:
+                if layer_cache is not None:
+                    eph = self._gather_gdn_pre_row_states(
+                        layer_cache,
+                        pre_gdn_states[index],
+                        active_rows,
+                        total_len,
+                    )
+                else:
+                    eph = None
+                # Batch active rows as (k_act, 1, H) for a single 1-step GDN kernel.
+                mixed_b = mixed.transpose(1, 0, 2)
+                branch_b = layer["linear_attn"](mixed_b, mask=None, cache=eph)
+                branch = branch_b.transpose(1, 0, 2)
+            else:
+                meta = pre_qsa_meta.get(index)
+                snap = qsa_snaps.get(index)
+                self_attn = layer["self_attn"]
+                if (
+                    meta is not None
+                    and snap is None
+                    and not meta[0]
+                    and self_attn.can_shadow_commit_p1_dense(
+                        layer_cache, meta[1] + total_len
+                    )
+                ):
+                    branch = self_attn.shadow_commit_p1_dense_forward(
+                        mixed,
+                        layer_cache,
+                        meta[1],
+                        total_len,
+                        active_rows,
+                        position_ids,
+                        target_verify,
+                    )
+                elif (
+                    meta is not None
+                    and snap is not None
+                    and not meta[0]
+                    and self_attn.can_shadow_commit_p1_gathered(
+                        layer_cache, meta[1] + total_len
+                    )
+                ):
+                    branch = self_attn.shadow_commit_p1_gathered_forward(
+                        mixed,
+                        layer_cache,
+                        snap,
+                        meta[1],
+                        total_len,
+                        active_rows,
+                        position_ids,
+                        target_verify,
+                    )
+                elif snap is None or layer_cache is None:
+                    branch = self_attn(
+                        mixed,
+                        mask=None,
+                        cache=layer_cache,
+                        position_ids=position_ids,
+                        target_verify=use_tv,
+                    )
+                elif k_act == 1:
+                    r = active_rows[0]
+                    snap.rewind_to_row(r)
+                    row_pos = (
+                        None if position_ids is None else position_ids[..., r : r + 1]
+                    )
+                    branch = self_attn(
+                        mixed,
+                        mask=None,
+                        cache=layer_cache,
+                        position_ids=row_pos,
+                        target_verify=False,
+                    )
+                    snap.restore_row(r)
+                else:
+                    branches = []
+                    for pos_i, r in enumerate(active_rows):
+                        snap.rewind_to_row(r)
+                        row_pos = (
+                            None
+                            if position_ids is None
+                            else position_ids[..., r : r + 1]
+                        )
+                        b_i = self_attn(
+                            mixed[:, pos_i : pos_i + 1, :],
+                            mask=None,
+                            cache=layer_cache,
+                            position_ids=row_pos,
+                            target_verify=False,
+                        )
+                        snap.restore_row(r)
+                        branches.append(b_i)
+                    branch = mx.concatenate(branches, axis=1)
+
+            mixed, hyper_input, injection_weights = layer["mlp_hyper_connection"](
+                hyper_input,
+                target_verify=use_tv,
+                write=(branch, injection_weights),
+            )
+            mlp = layer["mlp"]
+            branch = _VERIFIER._feed_forward(mlp, mixed) if use_tv else mlp(mixed)
+            if defer_write:
+                out, write = hyper_input, (branch, injection_weights)
+            else:
+                out = _hc_write(hyper_input, branch, injection_weights)
+                write = None
+            dispatch_idx = cs + p * n_core + index
+            if eager and (
+                dispatch_idx < _EAGER_DISPATCH_WARMUP
+                or dispatch_idx % _EAGER_DISPATCH_EVERY == 0
+            ):
+                mx.async_eval(out, *(write or ()))
+        if write is not None:
+            out = _hc_write(out, *write)
+        return out
+
+    def _looped_call_commit_p1(
+        self,
+        inputs: mx.array,
+        inputs_embeds: Optional[mx.array],
+        mask: Optional[mx.array],
+        cache,
+        position_ids: Optional[mx.array],
+        capture_layer_ids,
+        hidden_sink,
+        gdn_sink,
+        thinking_mask=None,
+    ):
+        """Recurrent-depth forward under 1x Pass-1 Anchor cache policy (`commit_p1`)
+        with optional 4-stream HC pairwise unit-residual syndrome early exit."""
+        loop = self.loop
+        cs, ce = loop.core_start, loop.core_end
+        T = loop.effective_num_passes()
+        n_core = ce - cs
+        prelude, core, coda = (
+            self.layers[:cs],
+            self.layers[cs:ce],
+            self.layers[ce:],
+        )
+        n_phys = len(self.layers)
+        capture_list = list(capture_layer_ids) if capture_layer_ids else []
+        capture = set(capture_list)
+        for lid in capture:
+            if lid < 0 or lid >= n_phys:
+                raise ValueError(
+                    f"capture_layer_id {lid} out of range for {n_phys} physical layers"
+                )
+        draft_capture = False
+        if capture and self.args.model_type == "qwen4_moe_text":
+            owner = getattr(self, "_omlx_mtp_prime_host", None)
+            draft_capture = (
+                owner is not None
+                and getattr(owner(), "_omlx_drafter", None) is not None
+            )
+        captured_by_id: Optional[dict[int, Any]] = (
+            {} if (hidden_sink is not None and capture) else None
+        )
+        if cache is None:
+            cache = [None] * n_phys
+        else:
+            if len(cache) < n_phys:
+                raise ValueError(
+                    f"commit_p1 loop cache has {len(cache)} slots, expected {n_phys}"
+                )
+            cache = cache[:n_phys]
+            if any(getattr(c, "_speculation", None) is not None for c in cache):
+                gdn_sink = []
+        target_verify = gdn_sink is not None
+        core_caches = cache[cs:ce]
+        coda_cache = cache[ce:]
+
+        hidden_states = (
+            self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        )
+        hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
+        B, L, _ = hidden_states.shape
+        row_exact = (
+            target_verify
+            and _row_exact_verify_armed()
+            and hidden_states.ndim == 3
+            and B == 1
+            and L > 1
+        )
+        defer_write = hc_fused.write_enabled()
+        eager = (
+            _EAGER_DISPATCH
+            and B * L <= _EAGER_DISPATCH_MAX_ROWS
+        )
+        ssm_mask_override = (
+            mask if isinstance(mask, mx.array) and mask.ndim == 2 else None
+        )
+        if inputs is not None and self._ple_layer_ids:
+            for index in self._ple_layer_ids:
+                ple_embed = self.layers[index]["ple"].ple_embedding
+                ple_embed.schedule_host_inputs(inputs, cache[index])
+
+        # 1. Prelude (`0 .. cs - 1`)
+        hidden_states = self._run_loop_segment(
+            hidden_states,
+            prelude,
+            cache[:cs],
+            inputs,
+            position_ids,
+            target_verify,
+            gdn_sink,
+            ssm_mask_override,
+            eager,
+            defer_write,
+            flush_write=True,
+            layer_offset=0,
+            capture=capture,
+            draft_capture=draft_capture,
+            captured_by_id=captured_by_id,
+        )
+        anchor = hidden_states
+
+        # 2. Pre-Pass-0 snapshots (zero-copy MLX array refs for GDN; offsets for QSA)
+        pre_gdn_states: dict[int, list[Any]] = {}
+        pre_qsa_meta: dict[int, Any] = {}
+        gdn_need_states_set: list[Any] = []
+        if T >= 2:
+            want_gdn_states = target_verify and B == 1 and L > 1
+            for idx, (layer, c) in enumerate(zip(core, core_caches)):
+                if c is None:
+                    continue
+                if layer.is_linear:
+                    pre_gdn_states[idx] = list(c.cache)
+                    if want_gdn_states:
+                        c._commit_p1_need_states = True
+                        gdn_need_states_set.append(c)
+                else:
+                    pre_qsa_meta[idx] = _CommitP1QSASnap.record_pre(c)
+
+        # 3. Core Pass 0 (`p = 0`) — commits the 1x Pass-1 Anchor state
+        try:
+            s_0 = self._run_loop_segment(
+                anchor,
+                core,
+                core_caches,
+                inputs,
+                position_ids,
+                target_verify,
+                gdn_sink,
+                ssm_mask_override,
+                eager,
+                defer_write,
+                flush_write=True,
+                layer_offset=cs,
+                capture=capture if T == 1 else None,
+                draft_capture=draft_capture,
+                captured_by_id=captured_by_id,
+                dispatch_offset=cs,
+            )
+
+            use_adapt = loop.adaptive_active() and T == 3
+            tau1, tau2 = loop.syndrome_taus() if use_adapt else (0.0, 0.0)
+            s_final = s_0
+            s_penultimate = s_0
+
+            if T <= 1:
+                loop.record_stats(p1=B * L, p2=0, p3=0)
+            elif B == 1 and (L == 1 or target_verify):
+                # --- Fast decode (L=1) & per-row sparse MTP verify (L=2..16) ---
+                # Pre-build gathered QSA snapshots lazily (empty when <=2048 dense)
+                # so syn1 and tail copies resolve in ONE single GPU sync!
+                qsa_snaps: dict[int, Any] = {}
+                eval_tails: list[mx.array] = []
+                for idx, meta in pre_qsa_meta.items():
+                    c_qsa = core_caches[idx]
+                    if not meta[0] and core[idx]["self_attn"].can_shadow_commit_p1_dense(
+                        c_qsa, meta[1] + L
+                    ):
+                        continue
+                    snap = _CommitP1QSASnap.capture_p1(c_qsa, meta)
+                    qsa_snaps[idx] = snap
+                    eval_tails.extend(snap.tail_arrays())
+
+                if use_adapt:
+                    syn1 = loop.syndrome_l27(s_0)
+                    if eval_tails:
+                        mx.eval(syn1, *eval_tails)
+                    syn1_vals = syn1[0].tolist()
+                    active1 = [r for r in range(L) if syn1_vals[r] > tau1]
+                else:
+                    if eval_tails:
+                        mx.eval(eval_tails)
+                    active1 = list(range(L))
+
+                if not active1:
+                    loop.record_stats(p1=L, p2=0, p3=0)
+                    s_final = s_0
+                else:
+                    try:
+                        # Pass 1 on ONLY active1 rows
+                        if len(active1) == L:
+                            anchor1, m_prev1 = anchor, s_0
+                        else:
+                            idx1_arr = mx.array(active1, dtype=mx.int32)
+                            anchor1 = anchor[:, idx1_arr, :]
+                            m_prev1 = s_0[:, idx1_arr, :]
+                        out1 = loop.workspace_entry(
+                            1, anchor1, m_prev1, row_exact=row_exact and len(active1) > 1
+                        )
+                        s1_act = self._run_commit_p1_sparse_pass(
+                            1,
+                            out1,
+                            m_prev1,
+                            core,
+                            core_caches,
+                            pre_gdn_states,
+                            pre_qsa_meta,
+                            qsa_snaps,
+                            active1,
+                            L,
+                            position_ids,
+                            target_verify,
+                            eager,
+                            defer_write,
+                            row_exact and len(active1) > 1,
+                            cs,
+                            n_core,
+                        )
+                        s_penultimate = s1_act
+
+                        # Decide Pass 2 active rows
+                        if T < 3:
+                            active2_sub = []
+                        elif use_adapt:
+                            syn2 = loop.syndrome_l27(s1_act)
+                            syn2_vals = syn2[0].tolist()
+                            active2_sub = [
+                                j for j, v in enumerate(syn2_vals) if v > tau2
+                            ]
+                        else:
+                            active2_sub = list(range(len(active1)))
+
+                        n_p1 = L - len(active1)
+                        n_p2 = len(active1) - len(active2_sub)
+                        n_p3 = len(active2_sub)
+                        loop.record_stats(p1=n_p1, p2=n_p2, p3=n_p3)
+
+                        # Build final per-row result tensor
+                        if not active2_sub:
+                            if len(active1) == L:
+                                s_final = s1_act
+                            else:
+                                rows_out = [
+                                    s_0[:, r : r + 1, :] for r in range(L)
+                                ]
+                                for j, r in enumerate(active1):
+                                    rows_out[r] = s1_act[:, j : j + 1, :]
+                                s_final = mx.concatenate(rows_out, axis=1)
+                        else:
+                            active2 = [active1[j] for j in active2_sub]
+                            if len(active2_sub) == len(active1):
+                                anchor2, m_prev2 = anchor1, s1_act
+                            else:
+                                sub_arr = mx.array(active2_sub, dtype=mx.int32)
+                                anchor2 = anchor1[:, sub_arr, :]
+                                m_prev2 = s1_act[:, sub_arr, :]
+                            out2 = loop.workspace_entry(
+                                2,
+                                anchor2,
+                                m_prev2,
+                                row_exact=row_exact and len(active2) > 1,
+                            )
+                            s2_act = self._run_commit_p1_sparse_pass(
+                                2,
+                                out2,
+                                m_prev2,
+                                core,
+                                core_caches,
+                                pre_gdn_states,
+                                pre_qsa_meta,
+                                qsa_snaps,
+                                active2,
+                                L,
+                                position_ids,
+                                target_verify,
+                                eager,
+                                defer_write,
+                                row_exact and len(active2) > 1,
+                                cs,
+                                n_core,
+                            )
+                            if len(active2) == L:
+                                s_final = s2_act
+                            else:
+                                rows_out = [
+                                    s_0[:, r : r + 1, :] for r in range(L)
+                                ]
+                                for j, r in enumerate(active1):
+                                    rows_out[r] = s1_act[:, j : j + 1, :]
+                                for j, r in enumerate(active2):
+                                    rows_out[r] = s2_act[:, j : j + 1, :]
+                                s_final = mx.concatenate(rows_out, axis=1)
+                    finally:
+                        for snap in qsa_snaps.values():
+                            snap.restore_all()
+            else:
+                # --- Prefill (L > 1, not verify) or multi-row batch (B > 1) ---
+                done1 = None
+                out_adapt = s_0
+                run_extra = True
+                if use_adapt:
+                    syn1 = loop.syndrome_l27(s_0)
+                    done1 = syn1 <= tau1
+                    # For small batches (e.g. B>1 decode), check full convergence.
+                    if L == 1 and bool(mx.all(done1).item()):
+                        loop.record_stats(p1=B * L, p2=0, p3=0)
+                        run_extra = False
+
+                if run_extra:
+                    p1_gdn_states = {
+                        idx: list(core_caches[idx].cache)
+                        for idx in pre_gdn_states
+                    }
+                    qsa_snaps = {}
+                    eval_tails = []
+                    for idx, meta in pre_qsa_meta.items():
+                        snap = _CommitP1QSASnap.capture_p1(core_caches[idx], meta)
+                        qsa_snaps[idx] = snap
+                        eval_tails.extend(snap.tail_arrays())
+                    if eval_tails:
+                        mx.eval(eval_tails)
+
+                    m_prev = s_0
+                    done2 = None
+                    try:
+                        for p in range(1, T):
+                            if p == T - 1:
+                                s_penultimate = m_prev
+                            # Rewind core caches to pre-Pass-0 state
+                            for idx, pre_state in pre_gdn_states.items():
+                                core_caches[idx].cache = list(pre_state)
+                            for snap in qsa_snaps.values():
+                                snap.rewind_to_pre()
+                            out = loop.workspace_entry(
+                                p, anchor, m_prev, row_exact=False
+                            )
+                            fa_cache = next(
+                                (
+                                    c
+                                    for l, c in zip(core, core_caches)
+                                    if not l.is_linear
+                                ),
+                                None,
+                            )
+                            lin_cache = next(
+                                (
+                                    c
+                                    for l, c in zip(core, core_caches)
+                                    if l.is_linear
+                                ),
+                                None,
+                            )
+                            fa_mask = (
+                                _create_qwen3_5_attention_mask(out, fa_cache)
+                                if fa_cache is not None
+                                else None
+                            )
+                            ssm_mask = (
+                                q35_language._create_qwen3_5_ssm_mask(out, lin_cache)
+                                if lin_cache is not None
+                                else None
+                            )
+                            if ssm_mask_override is not None:
+                                ssm_mask = ssm_mask_override
+                            write = None
+                            for index, (layer, layer_cache) in enumerate(
+                                zip(core, core_caches)
+                            ):
+                                phys_idx = cs + index
+                                if phys_idx in loop.mixer_layers:
+                                    if write is not None:
+                                        out = _hc_write(out, *write)
+                                        write = None
+                                    out = loop.mixer(
+                                        p, phys_idx, out, m_prev, row_exact=False
+                                    )
+                                layer_mask = (
+                                    ssm_mask if layer.is_linear else fa_mask
+                                )
+                                out = layer(
+                                    out,
+                                    inputs,
+                                    mask=layer_mask,
+                                    cache=layer_cache,
+                                    position_ids=position_ids,
+                                    gdn_sink=None,
+                                    target_verify=False,
+                                    write=write,
+                                    defer_write=defer_write,
+                                    attention_sink=None,
+                                )
+                                if defer_write:
+                                    out, write = out[0], out[1:]
+                            if write is not None:
+                                out = _hc_write(out, *write)
+                            m_prev = out
+                            if use_adapt:
+                                if p == 1:
+                                    syn2 = loop.syndrome_l27(m_prev)
+                                    done2 = (~done1) & (syn2 <= tau2)
+                                    out_adapt = mx.where(
+                                        done2[..., None], m_prev, out_adapt
+                                    )
+                                    if L == 1 and bool(mx.all(done1 | done2).item()):
+                                        m_prev = out_adapt
+                                        break
+                                elif p == 2:
+                                    need3 = (~done1) & (~done2)
+                                    out_adapt = mx.where(
+                                        need3[..., None], m_prev, out_adapt
+                                    )
+                                    m_prev = out_adapt
+                        s_final = m_prev
+                    finally:
+                        # Commit Pass-1 Anchor state back into core_caches
+                        for idx, p1_state in p1_gdn_states.items():
+                            core_caches[idx].cache = list(p1_state)
+                        for snap in qsa_snaps.values():
+                            snap.restore_all()
+        finally:
+            for c in gdn_need_states_set:
+                c._commit_p1_need_states = False
+            for idx in pre_qsa_meta:
+                c = core_caches[idx]
+                if hasattr(c, "_commit_p1_hold_compact"):
+                    c._commit_p1_hold_compact = False
+
+        # 4. Optional LoopCD-Hidden
+        ref = s_0 if loop.loop_cd_ref == "first" else s_penultimate
+        eff_thinking_mask = (
+            thinking_mask
+            if thinking_mask is not None
+            else self._resolve_loop_cd_thinking_mask(cache, s_final.shape[0])
+        )
+        hidden_states = loop.apply_loop_cd(
+            s_final,
+            ref,
+            thinking_mask=eff_thinking_mask,
+            row_exact=row_exact,
+        )
+
+        # 5. Coda (`ce .. n_phys - 1`) + final mixer
+        hidden_states, write = self._run_loop_segment(
+            hidden_states,
+            coda,
+            coda_cache,
+            inputs,
+            position_ids,
+            target_verify,
+            gdn_sink,
+            ssm_mask_override,
+            eager,
+            defer_write,
+            flush_write=False,
+            lora_scope=("coda", 0, row_exact),
+            layer_offset=ce,
+            capture=capture,
+            draft_capture=draft_capture,
+            captured_by_id=captured_by_id,
+            dispatch_offset=cs + T * n_core,
+        )
+
+        mixed = None
+        if write is not None:
+            mixed, hidden_states = self.hyper_connection_mixer(
+                hidden_states, target_verify=target_verify, write=write
+            )
+
+        if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
+            host = host_ref() if host_ref is not None else None
+            if host is not None:
+                from omlx.patches.mlx_lm_mtp import prompt_priming
+
+                if prompt_priming.capture_eligible(host, cache):
+                    prompt_priming.maybe_capture(
+                        host,
+                        inputs,
+                        hidden_states,
+                        cache,
+                    )
+
+        if hidden_sink is not None and capture_layer_ids == []:
             hidden_sink.append(hidden_states)
 
         if mixed is None:
@@ -7079,7 +8345,7 @@ class LanguageModel(Qwen3_5LanguageModel):
     def layers(self):
         held = self.model.layers
         loop = self.model.loop
-        if loop is None:
+        if loop is None or loop.cache_policy == "commit_p1":
             return held
         # Each extra core pass gets its own cache slot, so the layer list
         # repeats the core span once per pass.

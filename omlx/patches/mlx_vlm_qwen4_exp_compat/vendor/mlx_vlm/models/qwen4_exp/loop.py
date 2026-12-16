@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,19 @@ def _mix_post_plain(
     return one_plus_dk * x4 + gamma * delta
 
 
+@_COMPILE_SHAPELESS
+def _hc_syndrome_l27_compiled(x: mx.array) -> mx.array:
+    """Zero-parameter 4-stream HC pairwise unit-residual syndrome in [0, hc].
+
+    ``x`` has shape ``(*prefix, hc, d)``.
+    """
+    xf = x.astype(mx.float32)
+    hc = float(xf.shape[-2])
+    u = xf / (mx.sqrt(mx.sum(xf * xf, axis=-1, keepdims=True)) + 1e-8)
+    s_vec = mx.sum(u, axis=-2)
+    return hc - mx.sum(s_vec * s_vec, axis=-1) / hc
+
+
 class LoopAdapter:
     """Runtime for a pre-folded `loop_adapter_mlx` recurrent-depth sidecar.
 
@@ -149,10 +163,18 @@ class LoopAdapter:
         self.s_hat_mode = str(meta["s_hat_mode"])
         self.delta_rms_match = bool(meta["delta_rms_match"])
         self.sushi_compat = bool(meta.get("sushi_compat", False))
+        self.cache_policy = str(meta.get("cache_policy", "separate"))
+        if self.cache_policy not in ("separate", "commit_p1"):
+            raise ValueError(f"unsupported cache_policy {self.cache_policy!r}")
+        syn_cfg = meta.get("syndrome_early_exit") or {}
+        self.syndrome_enabled = bool(syn_cfg.get("enabled", False))
+        self.syndrome_tau_p1 = float(syn_cfg.get("tau_p1", 2.536153))
+        self.syndrome_tau_p2 = float(syn_cfg.get("tau_p2", 2.607781))
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "first"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "per_stream"))
         self.loop_cd_rms_match = bool(meta.get("loop_cd_rms_match", True))
+        self.stats = {"tokens": 0, "p1": 0, "p2": 0, "p3": 0}
         if not math.isfinite(self.loop_cd_omega) or self.loop_cd_omega < 0.0:
             raise ValueError(
                 f"loop_cd_omega must be finite and >= 0.0, got {self.loop_cd_omega!r}"
@@ -192,22 +214,41 @@ class LoopAdapter:
                 self._mix_scales[lid] = 1.0 + w[key].astype(mx.float32)
         for p in range(1, self.num_passes):
             gs_key = f"pass.{p}.workspace_entry.gs_tanh"
+            gm_tanh_key = f"pass.{p}.workspace_entry.gm_tanh"
             gm_key = f"pass.{p}.workspace_entry.gm"
-            if gs_key in w and gm_key in w:
+            if gs_key in w and (gm_tanh_key in w or gm_key in w):
                 gs = w[gs_key].astype(mx.float32)
-                gm = w[gm_key].astype(mx.float32)
-                if self.delta_rms_match and not self.sushi_compat:
-                    gm = mx.tanh(gm)
+                if (
+                    gm_tanh_key in w
+                    and (self.delta_rms_match and not self.sushi_compat or gm_key not in w)
+                ):
+                    gm = w[gm_tanh_key].astype(mx.float32)
+                else:
+                    gm = w[gm_key].astype(mx.float32)
+                    if self.delta_rms_match and not self.sushi_compat:
+                        gm = mx.tanh(gm)
                 self._ws_gates[p] = (gs, gm)
             for lid in self.mixer_layers:
+                dk_tanh_key = f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"
+                ga_tanh_key = f"pass.{p}.mixer.{lid}.gamma_tanh"
                 dk_key = f"pass.{p}.mixer.{lid}.one_plus_dkappa"
                 ga_key = f"pass.{p}.mixer.{lid}.gamma"
-                if dk_key in w and ga_key in w:
-                    dk = w[dk_key].astype(mx.float32)
-                    ga = w[ga_key].astype(mx.float32)
-                    if self.delta_rms_match and not self.sushi_compat:
-                        dk = 1.0 + mx.tanh(dk - 1.0)
-                        ga = mx.tanh(ga)
+                has_dk = dk_tanh_key in w or dk_key in w
+                has_ga = ga_tanh_key in w or ga_key in w
+                if has_dk and has_ga:
+                    use_pre_tanh = self.delta_rms_match and not self.sushi_compat
+                    if dk_tanh_key in w and (use_pre_tanh or dk_key not in w):
+                        dk = w[dk_tanh_key].astype(mx.float32)
+                    else:
+                        dk = w[dk_key].astype(mx.float32)
+                        if use_pre_tanh:
+                            dk = 1.0 + mx.tanh(dk - 1.0)
+                    if ga_tanh_key in w and (use_pre_tanh or ga_key not in w):
+                        ga = w[ga_tanh_key].astype(mx.float32)
+                    else:
+                        ga = w[ga_key].astype(mx.float32)
+                        if use_pre_tanh:
+                            ga = mx.tanh(ga)
                     self._mix_gates[(p, lid)] = (dk, ga)
         to_eval = [
             self._ws_scale_s,
@@ -243,6 +284,15 @@ class LoopAdapter:
             payload["loop_cd_rms_match"] = False
         if bool(meta.get("sushi_compat", False)):
             payload["sushi_compat"] = True
+        if str(meta.get("cache_policy", "separate")) != "separate":
+            payload["cache_policy"] = str(meta["cache_policy"])
+        syn = meta.get("syndrome_early_exit")
+        if isinstance(syn, dict) and syn.get("enabled"):
+            payload["syndrome_early_exit"] = {
+                "enabled": True,
+                "tau_p1": float(syn.get("tau_p1", 2.536153)),
+                "tau_p2": float(syn.get("tau_p2", 2.607781)),
+            }
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -297,6 +347,49 @@ class LoopAdapter:
                 "this runtime does not consume them"
             )
         return cls(weights, meta)
+
+    def effective_num_passes(self) -> int:
+        raw = os.environ.get("OMLX_LOOP_PASSES", "").strip()
+        if raw:
+            try:
+                return max(1, min(self.num_passes, int(raw)))
+            except ValueError:
+                pass
+        return self.num_passes
+
+    def adaptive_active(self) -> bool:
+        if not self.syndrome_enabled or self.effective_num_passes() != 3:
+            return False
+        raw = os.environ.get("OMLX_LOOP_ADAPTIVE", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    def syndrome_taus(self) -> tuple[float, float]:
+        t1_s = os.environ.get("OMLX_LOOP_TAU_P1", "").strip()
+        t2_s = os.environ.get("OMLX_LOOP_TAU_P2", "").strip()
+        t1 = float(t1_s) if t1_s else self.syndrome_tau_p1
+        t2 = float(t2_s) if t2_s else self.syndrome_tau_p2
+        return t1, t2
+
+    def syndrome_l27(self, h: mx.array) -> mx.array:
+        x = h.reshape(*h.shape[:-1], self.hc_count, self.hidden_size)
+        return _hc_syndrome_l27_compiled(x)
+
+    def reset_stats(self) -> None:
+        self.stats = {"tokens": 0, "p1": 0, "p2": 0, "p3": 0}
+
+    def record_stats(self, p1: int, p2: int, p3: int) -> None:
+        self.stats["p1"] += int(p1)
+        self.stats["p2"] += int(p2)
+        self.stats["p3"] += int(p3)
+        self.stats["tokens"] += int(p1 + p2 + p3)
+
+    def mean_passes(self) -> float:
+        toks = self.stats["tokens"]
+        if toks <= 0:
+            return 0.0
+        return (
+            self.stats["p1"] * 1 + self.stats["p2"] * 2 + self.stats["p3"] * 3
+        ) / toks
 
     def workspace_entry(
         self,

@@ -754,6 +754,8 @@ def _commit_replay(cache, index, record, lengths):
 def deferred_states_ready(cache, index, length) -> bool:
     """Whether ``record_deferred_states`` can record slot ``index`` for one
     block covering the whole speculative window."""
+    if getattr(cache, "_commit_p1_need_states", False):
+        return False
     transaction = getattr(cache, "_speculation", None)
     return (
         _PATCHED
