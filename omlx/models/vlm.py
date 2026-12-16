@@ -250,6 +250,11 @@ class VLMModelAdapter(nn.Module):
         return getattr(self._language_model, "affine8_kv_attention", False) is True
 
     @property
+    def affine4_kv_attention(self) -> bool:
+        """Whether the language model's attention also supports in-register affine4/affine4_v2 caches."""
+        return getattr(self._language_model, "affine4_kv_attention", False) is True
+
+    @property
     def supports_skip_lm_head(self) -> bool:
         """Whether the wrapped official language model has a cache-only pass."""
         return self.model_type in _SKIP_LOGITS_MODEL_TYPES

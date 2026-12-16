@@ -77,6 +77,8 @@ class CacheTypeRegistry:
         "BatchAffine4KVCache": CacheType.KVCACHE,
         "Affine8KVCache": CacheType.KVCACHE,
         "BatchAffine8KVCache": CacheType.KVCACHE,
+        "Affine4V2KVCache": CacheType.KVCACHE,
+        "BatchAffine4V2KVCache": CacheType.KVCACHE,
         # DeepSeek V4 compressed-attention pool. Handlers live in
         # patches/deepseek_v4/cache_handlers.py and register on patch apply.
         "PoolingCache": CacheType.POOLING_CACHE,

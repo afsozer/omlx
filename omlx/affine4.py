@@ -27,16 +27,29 @@ logger = logging.getLogger(__name__)
 
 AFFINE4_SCHEME = "affine4"
 AFFINE8_SCHEME = "affine8"
+AFFINE4_V2_SCHEME = "affine4_v2"
+
+# Optimal 2-bit Lloyd-Max quantizer for N(0, 1) (after orthonormal RHT).
+# Unit-RMS values rotated by a random Hadamard matrix are closely Gaussian;
+# storing per-vector RMS (float16) + 2-bit Lloyd-Max indices cuts V storage
+# to 34 bytes/head/token (4x smaller than Q8, 8x smaller than BF16) with
+# ~2x lower MSE than uniform 2-bit.
+_LLOYD_MAX_2B_THRESH = 0.98159883
+_LLOYD_MAX_2B_CENTROIDS = (-1.51041761, -0.45278004, 0.45278004, 1.51041761)
 
 __all__ = [
     "AFFINE4_SCHEME",
     "AFFINE8_SCHEME",
+    "AFFINE4_V2_SCHEME",
     "Affine4Codec",
     "Affine8Codec",
+    "Gaussian2Codec",
     "Affine4KVCache",
     "Affine8KVCache",
+    "Affine4V2KVCache",
     "BatchAffine4KVCache",
     "BatchAffine8KVCache",
+    "BatchAffine4V2KVCache",
 ]
 
 _BITS = 4
@@ -243,6 +256,231 @@ class Affine8Codec(Affine4Codec):
     """Signed int8 codec with deterministic orthonormal rotation."""
 
     bits = 8
+
+
+@cache
+def _dequantize_v2_rotated_kernel():
+    if not (hasattr(mx, "metal") and mx.metal.is_available()):
+        return None
+    c0, c1, c2, c3 = _LLOYD_MAX_2B_CENTROIDS
+    return mx.fast.metal_kernel(
+        name="gaussian2_dequantize_rotated",
+        input_names=["packed", "scales"],
+        output_names=["output"],
+        ensure_row_contiguous=False,
+        source=f"""
+            constexpr float CB[4] = {{{c0}f, {c1}f, {c2}f, {c3}f}};
+            uint index = thread_position_in_grid.x;
+            uint size = Dim;
+            for (int axis = 0; axis < Rank; ++axis) size *= scales_shape[axis];
+            if (index >= size) return;
+            uint row = index / Dim;
+            uint dimension = index % Dim;
+            long packed_offset = long(dimension / 16) * long(packed_strides[Rank]);
+            long scale_offset = 0;
+            for (int axis = Rank - 1; axis >= 0; --axis) {{
+                uint coordinate = row % scales_shape[axis];
+                row /= scales_shape[axis];
+                packed_offset += long(coordinate) * long(packed_strides[axis]);
+                scale_offset += long(coordinate) * long(scales_strides[axis]);
+            }}
+            uint code = (packed[packed_offset] >> (2 * (dimension % 16))) & 3u;
+            output[index] = static_cast<Output>(CB[code] * float(scales[scale_offset]));
+        """,
+    )
+
+
+class Gaussian2Codec(Affine4Codec):
+    """2-bit Lloyd-Max Gaussian codec with deterministic orthonormal RHT.
+
+    Stores 16 2-bit codebook indices per uint32 word plus one per-vector RMS
+    scale (float16), exploiting the near-Gaussian coordinate distribution after
+    Hadamard rotation (especially strong on unit-RMS value vectors).
+    """
+
+    bits = 2
+
+    def quantize(self, vectors: mx.array) -> TurboQuantMSEState:
+        rotated = self._rotate_forward(vectors)
+        rms = mx.sqrt(mx.mean(rotated * rotated, axis=-1))
+        divisor = mx.where(rms > 0, rms, 1.0)[..., None]
+        normed = rotated / divisor
+        t = _LLOYD_MAX_2B_THRESH
+        codes = (
+            (normed >= -t).astype(mx.uint32)
+            + (normed >= 0.0).astype(mx.uint32)
+            + (normed >= t).astype(mx.uint32)
+        )
+        if mx.default_device() == mx.cpu:
+            width = (self.dim + 15) // 16
+            codes = mx.pad(
+                codes,
+                [(0, 0)] * (codes.ndim - 1) + [(0, width * 16 - self.dim)],
+            )
+            words = codes.reshape(*codes.shape[:-1], width, 16)
+            packed = mx.sum(
+                words << (mx.arange(16, dtype=mx.uint32) * 2),
+                axis=-1,
+            )
+        else:
+            packed = _pack_lowbit(codes, 2)
+        return TurboQuantMSEState(rms.astype(mx.float16), packed)
+
+    def dequantize_rotated(
+        self, state: TurboQuantMSEState, dtype=mx.float32
+    ) -> mx.array:
+        if state.norms.ndim == 0:
+            expanded = TurboQuantMSEState(state.norms[None], state.indices[None])
+            return self.dequantize_rotated(expanded, dtype)[0]
+        signature = ("g2", self.dim, state.norms.ndim, state.norms.dtype, dtype)
+        if (
+            mx.default_device() == mx.gpu
+            and _DEQUANTIZE_LAUNCHABLE.get(signature) is not False
+            and state.norms.size
+        ):
+            try:
+                kernel = _dequantize_v2_rotated_kernel()
+                if kernel is not None:
+                    output = kernel(
+                        inputs=[state.indices, state.norms],
+                        template=[
+                            ("Dim", self.dim),
+                            ("Rank", state.norms.ndim),
+                            ("Output", dtype),
+                        ],
+                        output_shapes=[(*state.norms.shape, self.dim)],
+                        output_dtypes=[dtype],
+                        grid=(state.norms.size * self.dim, 1, 1),
+                        threadgroup=(256, 1, 1),
+                    )[0]
+                    if signature not in _DEQUANTIZE_LAUNCHABLE:
+                        mx.eval(output)
+                        _DEQUANTIZE_LAUNCHABLE[signature] = True
+                    return output
+            except (RuntimeError, ValueError) as error:
+                if is_command_buffer_error(error):
+                    raise
+                _DEQUANTIZE_LAUNCHABLE[signature] = False
+        if mx.default_device() == mx.cpu:
+            dimensions = mx.arange(self.dim, dtype=mx.uint32)
+            words = mx.take(state.indices, dimensions // 16, axis=-1)
+            codes = ((words >> ((dimensions % 16) * 2)) & 3).astype(mx.int32)
+        else:
+            codes = _unpack_lowbit(state.indices, 2, self.dim).astype(mx.int32)
+        cb = mx.array(_LLOYD_MAX_2B_CENTROIDS, dtype=mx.float32)
+        return (cb[codes] * state.norms.astype(mx.float32)[..., None]).astype(dtype)
+
+
+_FUSED_K4V2_QUANTIZE_SOURCE = f"""
+    uint d = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.x;
+    uint is_value = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+
+    float input_value = is_value
+        ? static_cast<float>(values[row * Dim + d])
+        : static_cast<float>(keys[row * Dim + d]);
+    float sign = is_value ? value_signs[d] : key_signs[d];
+    threadgroup float rotated[Dim];
+    rotated[d] = sign * input_value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = 1; stride < Dim; stride *= 2) {{
+        int base = int(d) & ~stride;
+        float low = rotated[base];
+        float high = rotated[base | stride];
+        float transformed = (int(d) & stride) ? low - high : low + high;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rotated[d] = transformed;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    float value = rotated[d] * rsqrt(float(Dim));
+
+    if (!is_value) {{
+        // Keys: 4-bit signed affine with float16 scale (66 B / head / tok at D=128)
+        float sg_pos = simd_max(value);
+        float sg_neg = simd_max(-value);
+        threadgroup float extrema[2 * SimdGroups];
+        if (lane == 0) {{
+            extrema[sg] = sg_pos;
+            extrema[SimdGroups + sg] = sg_neg;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float pos = (sg == 0 && lane < SimdGroups) ? extrema[lane] : 0.0f;
+        float neg = (sg == 0 && lane < SimdGroups) ? extrema[SimdGroups + lane] : 0.0f;
+        pos = simd_max(pos);
+        neg = simd_max(neg);
+        if (sg == 0 && lane == 0)
+            extrema[0] = max(pos / 7.0f, neg / 8.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float qscale = float(half(extrema[0]));
+        if (d == 0) key_scales[row] = half(qscale);
+        int code = qscale > 0.0f
+            ? int(rint(clamp(value / qscale, -8.0f, 7.0f)))
+            : 0;
+        threadgroup uint codes[Dim];
+        codes[d] = uint(code) & 0xFu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d < KeyPackedWidth) {{
+            uint word = 0u;
+            for (int i = 0; i < 8; ++i)
+                word |= codes[d * 8 + i] << (i * 4);
+            key_packed[row * KeyPackedWidth + d] = word;
+        }}
+    }} else {{
+        // Values: 2-bit Lloyd-Max Gaussian with float16 RMS scale (34 B / head / tok at D=128)
+        float sg_sq = simd_sum(value * value);
+        threadgroup float sums[SimdGroups];
+        if (lane == 0) sums[sg] = sg_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total_sq = (sg == 0 && lane < SimdGroups) ? sums[lane] : 0.0f;
+        total_sq = simd_sum(total_sq);
+        if (sg == 0 && lane == 0)
+            sums[0] = sqrt(total_sq / float(Dim));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float rms = float(half(sums[0]));
+        if (d == 0) value_scales[row] = half(rms);
+        float normed = rms > 0.0f ? (value / rms) : 0.0f;
+        uint code = (normed >= -{_LLOYD_MAX_2B_THRESH}f ? 1u : 0u)
+                  + (normed >= 0.0f ? 1u : 0u)
+                  + (normed >= {_LLOYD_MAX_2B_THRESH}f ? 1u : 0u);
+        threadgroup uint codes[Dim];
+        codes[d] = code;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d < ValPackedWidth) {{
+            uint word = 0u;
+            for (int i = 0; i < 16; ++i)
+                word |= codes[d * 16 + i] << (i * 2);
+            value_packed[row * ValPackedWidth + d] = word;
+        }}
+    }}
+"""
+
+
+@cache
+def _fused_k4v2_quantize_kernel(dim: int):
+    if (
+        not hasattr(mx, "metal")
+        or not mx.metal.is_available()
+        or dim < 32
+        or dim > 512
+        or dim % 16
+        or (dim & (dim - 1)) != 0
+    ):
+        return None
+    return mx.fast.metal_kernel(
+        name=f"affine_k4v2_fused_kv_quantize_d{dim}",
+        input_names=["keys", "values", "key_signs", "value_signs"],
+        output_names=[
+            "key_scales",
+            "key_packed",
+            "value_scales",
+            "value_packed",
+        ],
+        source=_FUSED_K4V2_QUANTIZE_SOURCE,
+    )
 
 
 _FUSED_QUANTIZE_SOURCE = r"""
@@ -1598,6 +1836,218 @@ class BatchAffine8KVCache(BatchAffine4KVCache, Affine8KVCache):
     @BatchTurboQuantKVCache.state.setter
     def state(self, value):
         Affine8KVCache.state.fset(self, value)
+        self._row_ends = None
+        self._phys_end = self.offset
+        self.offset = self._phys_end - self.left_padding
+
+
+class Affine4V2KVCache(Affine4KVCache):
+    """Asymmetric K=4-bit signed affine + V=2-bit Lloyd-Max Gaussian cache.
+
+    Average 3.0 bits/element (+ float16 per-vector scales): 6.25 KiB/tok across
+    Inkling 2's 8 global layers (1M tokens in ~6.25 GiB).
+    """
+
+    bits = 3.0
+    key_bits = 4
+    value_bits = 2
+    codec_class = Affine4Codec
+    value_codec_class = Gaussian2Codec
+    quantization_scheme = AFFINE4_V2_SCHEME
+
+    def __init__(self, bits: float | None = None, seed: int = 0):
+        super().__init__(bits=bits, seed=seed)
+        self.key_bits = 4
+        self.value_bits = 2
+
+    def _ensure_codecs(self, keys: mx.array, values: mx.array):
+        if keys.ndim != 4 or values.ndim != 4 or keys.shape[:3] != values.shape[:3]:
+            raise ValueError(
+                f"{self.quantization_scheme} keys and values must have matching B,H,T axes"
+            )
+        for name, tensor, seed, cls in (
+            ("key", keys, self.seed, self.codec_class),
+            ("value", values, self.seed + 1, self.value_codec_class),
+        ):
+            dim = tensor.shape[-1]
+            codec = getattr(self, f"{name}_codec")
+            if codec is None:
+                stored_dim = getattr(self, f"_{name}_dim", 0)
+                if stored_dim and stored_dim != dim:
+                    raise ValueError(
+                        f"{self.quantization_scheme} {name} dimension differs from metadata"
+                    )
+                setattr(self, f"{name}_codec", cls(dim, seed))
+                setattr(self, f"_{name}_dim", dim)
+            elif codec.dim != dim:
+                raise ValueError(
+                    f"{self.quantization_scheme} {name} head dimension changed"
+                )
+
+    @classmethod
+    def merge(cls, caches):
+        return BatchAffine4V2KVCache.merge(caches)
+
+    @Affine4KVCache.meta_state.setter
+    def meta_state(self, value):
+        if len(value) != 6 or value[3] != self.quantization_scheme:
+            raise ValueError(
+                f"{self.quantization_scheme} metadata requires scheme and key/value dimensions"
+            )
+        offset, bits, seed = int(value[0]), float(value[1]), int(value[2])
+        key_dim, value_dim = int(value[4]), int(value[5])
+        if bits != self.bits or offset < 0 or min(key_dim, value_dim) < 0:
+            raise ValueError(f"Invalid {self.quantization_scheme} cache metadata")
+        if (offset > 0 and min(key_dim, value_dim) == 0) or bool(key_dim) != bool(
+            value_dim
+        ):
+            raise ValueError(
+                f"{self.quantization_scheme} nonempty metadata requires positive dimensions"
+            )
+        self.bits, self.seed = bits, seed
+        self._key_dim, self._value_dim = key_dim, value_dim
+        self.key_codec = self.codec_class(key_dim, seed) if key_dim else None
+        self.value_codec = (
+            self.value_codec_class(value_dim, seed + 1) if value_dim else None
+        )
+        if hasattr(self, "left_padding"):
+            self._row_ends = None
+            self._phys_end = offset
+            self.offset = offset - self.left_padding
+        else:
+            self.offset = offset
+        self._cached_state = None
+        self._cached_state_offset = -1
+        self._shadow_keys = self._shadow_values = None
+
+    def rebuild_codecs(self, keys_state, values_state):
+        keys_state, values_state = self._unwrap(keys_state), self._unwrap(values_state)
+        if keys_state is None and values_state is None:
+            return
+        dimensions = (
+            self.key_codec.dim if self.key_codec is not None else self._key_dim,
+            self.value_codec.dim if self.value_codec is not None else self._value_dim,
+        )
+        for name, state, dim, b in zip(
+            ("key", "value"),
+            (keys_state, values_state),
+            dimensions,
+            (self.key_bits, self.value_bits),
+        ):
+            if dim <= 0:
+                raise ValueError(
+                    f"{self.quantization_scheme} {name} dimension is missing from metadata"
+                )
+            if not isinstance(state, TurboQuantMSEState):
+                raise ValueError(
+                    f"{self.quantization_scheme} {name} state must be TurboQuantMSEState"
+                )
+            vpw = 32 // b
+            packed_width = (dim + vpw - 1) // vpw
+            if (
+                state.norms.ndim != 3
+                or state.indices.shape != (*state.norms.shape, packed_width)
+                or state.indices.dtype != mx.uint32
+                or state.norms.dtype not in (mx.float16, mx.float32)
+            ):
+                raise ValueError(
+                    f"{self.quantization_scheme} {name} state shape/dtype disagrees with metadata"
+                )
+        if keys_state.norms.shape != values_state.norms.shape:
+            raise ValueError(
+                f"{self.quantization_scheme} key/value state axes disagree"
+            )
+        self._key_dim, self._value_dim = dimensions
+        self.key_codec = self.codec_class(dimensions[0], self.seed)
+        self.value_codec = self.value_codec_class(dimensions[1], self.seed + 1)
+
+    def _try_fused_kv_quantize(self, keys, values):
+        self._ensure_codecs(keys, values)
+        if mx.default_device() != mx.gpu:
+            return None, None
+        dim = keys.shape[-1]
+        if values.shape != keys.shape:
+            return None, None
+        signature = ("k4v2", dim, keys.dtype, values.dtype)
+        if _FUSED_QUANTIZE_LAUNCHABLE.get(signature) is False:
+            return None, None
+        try:
+            kernel = _fused_k4v2_quantize_kernel(dim)
+        except (RuntimeError, ValueError):
+            _FUSED_QUANTIZE_LAUNCHABLE[signature] = False
+            return None, None
+        if kernel is None:
+            return None, None
+        flat_keys = keys.reshape(-1, dim)
+        flat_values = values.reshape(-1, dim)
+        rows = flat_keys.shape[0]
+        k_width = dim // 8
+        v_width = dim // 16
+        try:
+            outputs = kernel(
+                inputs=[
+                    flat_keys,
+                    flat_values,
+                    self.key_codec.signs,
+                    self.value_codec.signs,
+                ],
+                template=[
+                    ("Dim", dim),
+                    ("SimdGroups", (dim + 31) // 32),
+                    ("KeyPackedWidth", k_width),
+                    ("ValPackedWidth", v_width),
+                ],
+                output_shapes=[
+                    (rows,),
+                    (rows, k_width),
+                    (rows,),
+                    (rows, v_width),
+                ],
+                output_dtypes=[
+                    mx.float16,
+                    mx.uint32,
+                    mx.float16,
+                    mx.uint32,
+                ],
+                grid=(dim * rows, 2, 1),
+                threadgroup=(dim, 1, 1),
+            )
+            key_scales, key_packed, value_scales, value_packed = outputs
+            if signature not in _FUSED_QUANTIZE_LAUNCHABLE:
+                mx.eval(*outputs)
+                _FUSED_QUANTIZE_LAUNCHABLE[signature] = True
+            shape = keys.shape[:-1]
+            return (
+                TurboQuantMSEState(
+                    key_scales.reshape(shape),
+                    key_packed.reshape(*shape, k_width),
+                ),
+                TurboQuantMSEState(
+                    value_scales.reshape(shape),
+                    value_packed.reshape(*shape, v_width),
+                ),
+            )
+        except (RuntimeError, ValueError) as error:
+            if is_command_buffer_error(error):
+                raise
+            _FUSED_QUANTIZE_LAUNCHABLE[signature] = False
+            return None, None
+
+
+class BatchAffine4V2KVCache(BatchAffine4KVCache, Affine4V2KVCache):
+    """Asymmetric K4/V2 cache with oMLX continuous-batching operations."""
+
+    def __init__(self, left_padding, bits: float | None = None, seed: int = 0):
+        super().__init__(left_padding, bits=bits, seed=seed)
+        self.key_bits = 4
+        self.value_bits = 2
+
+    def _new_single_cache(self):
+        return Affine4V2KVCache(bits=self.bits, seed=self.seed)
+
+    @BatchTurboQuantKVCache.state.setter
+    def state(self, value):
+        Affine4V2KVCache.state.fset(self, value)
         self._row_ends = None
         self._phys_end = self.offset
         self.offset = self._phys_end - self.left_padding

@@ -285,6 +285,7 @@ class MemoryMonitor:
         self._dtype_size: float = 2
         self._prefill_dtype_size: float = 2
         self._affine_prefill: bool = False
+        self._affine_prefill_chunk_keys: int | None = None
         self._kv_bytes_per_token_override: float | None = None
         # SDPA score-matrix width = model compute/activation dtype, distinct from
         # _dtype_size (which the scheduler may override to a fractional TurboQuant
@@ -508,6 +509,7 @@ class MemoryMonitor:
         ane_prefill_transient_bytes: int = 0,
         prefill_dtype_size: Optional[float] = None,
         affine_prefill: bool = False,
+        affine_prefill_chunk_keys: Optional[int] = None,
         prefill_scratch_bytes: int = 0,
         prefill_scratch_min_tokens: int = 1,
     ) -> None:
@@ -563,6 +565,11 @@ class MemoryMonitor:
             else dtype_size
         )
         self._affine_prefill = affine_prefill
+        self._affine_prefill_chunk_keys = (
+            int(affine_prefill_chunk_keys)
+            if affine_prefill_chunk_keys is not None and affine_prefill_chunk_keys > 0
+            else None
+        )
         self._score_dtype_size = (
             compute_dtype_size
             if compute_dtype_size and compute_dtype_size > 0
@@ -1008,11 +1015,20 @@ class MemoryMonitor:
             heads = self._num_attention_heads or self._num_kv_heads or 0
             kv_heads = self._num_kv_heads or 0
             dim = self._head_dim or 0
-            rows = max(1, _MAX_SCORE_ELEMENTS // max(1, heads * kv_len))
-            scores = heads * min(n_tokens, rows) * kv_len * 4
-            unpacked_kv = 2 * kv_heads * kv_len * dim * 4
-            query_and_output = 2 * heads * n_tokens * dim * 4
-            transient = max(transient, unpacked_kv + scores + query_and_output)
+            if self._affine_prefill_chunk_keys is not None:
+                # Bounded-memory chunked NAX prefill (e.g. Inkling 2): streams
+                # only one pass slice of BF16 K/V + fp32 online-softmax row state.
+                slice_k = min(kv_len, self._affine_prefill_chunk_keys)
+                unpacked_kv = 2 * kv_heads * slice_k * dim * 2
+                row_state = heads * n_tokens * (dim + 2) * 4
+                query_and_output = 2 * heads * n_tokens * dim * 2
+                transient = max(transient, unpacked_kv + row_state + query_and_output)
+            else:
+                rows = max(1, _MAX_SCORE_ELEMENTS // max(1, heads * kv_len))
+                scores = heads * min(n_tokens, rows) * kv_len * 4
+                unpacked_kv = 2 * kv_heads * kv_len * dim * 4
+                query_and_output = 2 * heads * n_tokens * dim * 4
+                transient = max(transient, unpacked_kv + scores + query_and_output)
         return transient + scratch
 
     def estimate_blocks_to_free(self, bytes_to_free: int, block_size: int) -> int:

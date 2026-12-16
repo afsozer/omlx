@@ -229,8 +229,13 @@ def _storage_layer_cache_types(
 
 _AFFINE4_CACHE_TYPES = ("Affine4KVCache", "BatchAffine4KVCache")
 _AFFINE8_CACHE_TYPES = ("Affine8KVCache", "BatchAffine8KVCache")
-_AFFINE_CACHE_TYPES = (*_AFFINE4_CACHE_TYPES, *_AFFINE8_CACHE_TYPES)
-_AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0}
+_AFFINE4_V2_CACHE_TYPES = ("Affine4V2KVCache", "BatchAffine4V2KVCache")
+_AFFINE_CACHE_TYPES = (
+    *_AFFINE4_CACHE_TYPES,
+    *_AFFINE8_CACHE_TYPES,
+    *_AFFINE4_V2_CACHE_TYPES,
+)
+_AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0, "affine4_v2": 3.0}
 _PACKED_CACHE_TYPES = (
     "TurboQuantKVCache",
     "BatchTurboQuantKVCache",
@@ -285,6 +290,7 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchAffine4V2KVCache": "Affine4V2KVCache",
         "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
     }
     return [
@@ -3633,7 +3639,7 @@ class PagedSSDCacheManager(CacheManager):
                 layer_data[0]
                 if isinstance(layer_data, tuple)
                 and len(layer_data) == 2
-                and layer_data[0] in ("__affine4__", "__affine8__")
+                and layer_data[0] in ("__affine4__", "__affine8__", "__affine4_v2__")
                 else None
             )
             meta = (
@@ -3653,6 +3659,8 @@ class PagedSSDCacheManager(CacheManager):
                 if affine_class in _AFFINE4_CACHE_TYPES
                 else "__affine8__"
                 if affine_class in _AFFINE8_CACHE_TYPES
+                else "__affine4_v2__"
+                if affine_class in _AFFINE4_V2_CACHE_TYPES
                 else None
             )
             if bool(affine_class) != bool(affine_marker) or (
@@ -3844,6 +3852,7 @@ class PagedSSDCacheManager(CacheManager):
                         "__turboquant_v2__",
                         "__affine4__",
                         "__affine8__",
+                        "__affine4_v2__",
                     )
                 ):
                     # TurboQuant v2: NamedTuple states (ks, vs)
@@ -3859,6 +3868,7 @@ class PagedSSDCacheManager(CacheManager):
                     format_tag = {
                         "__affine4__": "affine4",
                         "__affine8__": "affine8",
+                        "__affine4_v2__": "affine4_v2",
                     }.get(layer_data[0], "turboquant_v2")
                     cache_list_meta[f"layer_{i}_{format_tag}"] = "1"
                     cache_list_meta[f"layer_{i}_tq_key_type"] = type(ks).__name__
@@ -4170,6 +4180,8 @@ class PagedSSDCacheManager(CacheManager):
                 if cache_type in _AFFINE4_CACHE_TYPES
                 else "affine8"
                 if cache_type in _AFFINE8_CACHE_TYPES
+                else "affine4_v2"
+                if cache_type in _AFFINE4_V2_CACHE_TYPES
                 else None
             )
             if expected_affine_scheme != affine_scheme or (

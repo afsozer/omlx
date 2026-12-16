@@ -1188,6 +1188,139 @@ def nax_banded_sink_attention(
     )
 
 
+def nax_banded_sink_attention_quantized(
+    queries: mx.array,
+    keys_state,
+    values_state,
+    key_codec,
+    value_codec,
+    rel: mx.array,
+    sink: mx.array,
+    *,
+    scale: float,
+    left_padding: Optional[mx.array] = None,
+    pass_keys: int = 8192,
+) -> Optional[mx.array]:
+    """Bounded-memory banded NAX prefill over a quantized KV cache.
+
+    Streams quantized K/V in ``pass_keys``-token slices (~32 MiB BF16 transient
+    peak at 8192 keys x 8 KV heads x 128 dim, independent of total context
+    length up to 1M+ tokens) through the existing ``attention_nax_bdv``
+    key-range passes, evaluating the running online-softmax state between
+    slices so each unpacked slice is released immediately.
+    """
+    if (
+        queries.shape[-1] != 128
+        or queries.dtype not in _METAL_TYPES
+        or queries.shape[2] <= 8
+        or not banded_check_passed(queries.dtype)
+    ):
+        return None
+    B, H, qL, D = queries.shape
+    Hkv = keys_state.norms.shape[1]
+    S = int(keys_state.shape[2])
+    if S <= 0 or H % Hkv:
+        return None
+
+    # Slice boundary plan: align every internal boundary to _BK=32 and keep the
+    # last slice starting at or before S - qL so qL_off_local = (S - qL) - k0 >= 0
+    # in every pass (guarantees exact causal/band arithmetic with zero kernel edits).
+    q_start = S - qL
+    step = max(_BK, (int(pass_keys) // _BK) * _BK)
+    slices: list[tuple[int, int]] = []
+    pos = 0
+    while pos + step <= q_start:
+        slices.append((pos, pos + step))
+        pos += step
+    slices.append((pos, S))
+
+    wn = 2
+    bq = 16 * (_WM // wn)
+    NQ = (qL + bq - 1) // bq
+    NQ_aligned = qL // bq
+    state_size = B * H * NQ * bq * (D + 2)
+    rel_c = mx.contiguous(rel.astype(queries.dtype))
+    sinks_c = mx.contiguous(sink.astype(queries.dtype))
+    state = mx.zeros((1,), dtype=mx.float32)
+    out = None
+    n_pass = len(slices)
+
+    # Unwrap _QuantizedStateProxy once if needed
+    k_raw = getattr(keys_state, "_state", keys_state)
+    v_raw = getattr(values_state, "_state", values_state)
+    k_cls = type(k_raw)
+    v_cls = type(v_raw)
+
+    for i, (k0, k1) in enumerate(slices):
+        first, last = i == 0, i == n_pass - 1
+        k_sub = k_cls(k_raw.norms[:, :, k0:k1], k_raw.indices[:, :, k0:k1])
+        v_sub = v_cls(v_raw.norms[:, :, k0:k1], v_raw.indices[:, :, k0:k1])
+        k_bf = key_codec.dequantize_rotated(k_sub, queries.dtype)
+        v_bf = value_codec.dequantize_rotated(v_sub, queries.dtype)
+
+        kL_sub = k1 - k0
+        NK_sub = (kL_sub + _BK - 1) // _BK
+        NK_aligned_sub = kL_sub // _BK
+        qL_off_sub = q_start - k0
+        params = struct.pack(
+            "<6if11i",
+            B,
+            H,
+            D,
+            qL,
+            kL_sub,
+            H // Hkv,
+            float(scale),
+            NQ,
+            NK_sub,
+            NQ_aligned,
+            NK_aligned_sub,
+            qL - NQ_aligned * bq,
+            kL_sub - NK_aligned_sub * _BK,
+            qL_off_sub,
+            0,
+            NK_sub,
+            rel.shape[-1],
+            0,
+        )
+        params_arr = mx.array(memoryview(params), dtype=mx.uint8)
+        if left_padding is None:
+            pad = mx.zeros((B,), dtype=mx.int32)
+        else:
+            pad = mx.maximum(left_padding.astype(mx.int32) - k0, 0)
+        params_arr = mx.concatenate([params_arr, pad.view(mx.uint8)])
+
+        kernel = _kernel(
+            queries.dtype,
+            D,
+            D,
+            False,
+            False,
+            False,
+            True,
+            True,
+            first,
+            last,
+            wn,
+            True,
+            True,
+        )
+        out, state = kernel(
+            inputs=[queries, k_bf, v_bf, rel_c, sinks_c, state, params_arr],
+            grid=(NQ * _THREADS, H, B),
+            threadgroup=(_THREADS, 1, 1),
+            output_shapes=[
+                (B, qL, H, D) if last else (1,),
+                (1,) if last else (state_size,),
+            ],
+            output_dtypes=[queries.dtype, mx.float32],
+        )
+        # Release the unpacked BF16 slice immediately so peak transient KV stays O(pass_keys).
+        if not last:
+            mx.eval(state)
+    return out.transpose(0, 2, 1, 3)
+
+
 def uses_key_passes(queries: mx.array, keys: mx.array) -> bool:
     """True when ``nax_mixed_head_dim_attention`` would split the key range.
 

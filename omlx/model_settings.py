@@ -183,10 +183,10 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
 
 def validate_kv_compression_settings(scheme: str, bits: float) -> None:
     """Validate the persisted KV cache format and bit depth."""
-    affine_bits = {"affine4": 4, "affine8": 8}
+    affine_bits = {"affine4": 4, "affine8": 8, "affine4_v2": 3}
     if scheme not in ("turboquant", *affine_bits):
         raise ValueError(
-            "turboquant_kv_scheme must be 'turboquant', 'affine4', or 'affine8'"
+            "turboquant_kv_scheme must be 'turboquant', 'affine4', 'affine8', or 'affine4_v2'"
         )
     if scheme in affine_bits and bits != affine_bits[scheme]:
         raise ValueError(f"{scheme} requires turboquant_kv_bits={affine_bits[scheme]}")

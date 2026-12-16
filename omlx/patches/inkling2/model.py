@@ -32,6 +32,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ...utils import nax_attention
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -941,7 +942,7 @@ class Inkling2Attention(nn.Module):
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
-            if getattr(kv, "_row_ends", None) is not None and not kernels.q8_decode_ok(
+            if getattr(kv, "_row_ends", None) is not None and not kernels.quant_decode_ok(
                 q, kv
             ):
                 kv._align_row_ends()
@@ -951,19 +952,34 @@ class Inkling2Attention(nn.Module):
             if not isinstance(k, mx.array):
                 dtype = q.dtype
                 q = kv.key_codec.prepare_queries(q).astype(dtype)
-                if kernels.q8_decode_ok(q, kv):
-                    out = kernels.gqa_flash_decode_attention_q8(
+                if kernels.quant_decode_ok(q, kv):
+                    out = kernels.gqa_flash_decode_attention_quant(
                         q,
                         k,
                         v,
                         rel,
                         sink,
+                        kv,
                         scale=self.scale,
                         window=self.window,
                         left_padding=left_padding,
                         tails=_affine_tails(kv),
                     )
                     return kv.value_codec._rotate_inverse(out).astype(dtype)
+                if not self.window:
+                    out = nax_attention.nax_banded_sink_attention_quantized(
+                        q,
+                        k,
+                        v,
+                        kv.key_codec,
+                        kv.value_codec,
+                        rel,
+                        sink,
+                        scale=self.scale,
+                        left_padding=left_padding,
+                    )
+                    if out is not None:
+                        return kv.value_codec._rotate_inverse(out).astype(dtype)
                 k = kv.key_codec.dequantize_rotated(k, dtype)
                 v = kv.value_codec.dequantize_rotated(v, dtype)
                 value_codec = kv.value_codec
@@ -1398,6 +1414,9 @@ class Inkling2TextModel(nn.Module):
         order = self._visit_order()
         visits = [None] * len(order) if cache is None else self.visit_caches(cache)
         eval_every = _EVAL_EVERY if h.shape[1] <= _COMPILED_MAX_TOKENS else 0
+        prefill_flush = h.shape[1] >= 256 and cache is not None
+        prefill_block = max(1, int(self.args.n_layers_per_attn_res_block))
+        pending_conv: list = []
         last = len(visits) - 1
         blocks: list = []
         prelude = bank = tau = first_pass = None
@@ -1431,7 +1450,18 @@ class Inkling2TextModel(nn.Module):
                 bank=bank if loop_pass else None,
                 tau=None if layer.sliding else tau,
             )
-            if eval_every and visit < last and (visit + 1) % eval_every == 0:
+            if prefill_flush and c is not None:
+                conv_state = c[1]
+                if conv_state is not None:
+                    pending_conv.extend(
+                        a for a in getattr(conv_state, "cache", ()) if isinstance(a, mx.array)
+                    )
+                if (visit + 1) % prefill_block == 0 or visit == last:
+                    # Retire lazy conv/window prefill graphs every attention-residual
+                    # block so peak wired RAM does not accumulate ~2.4 GiB across 48 visits.
+                    mx.eval(h, *pending_conv)
+                    pending_conv.clear()
+            elif eval_every and visit < last and (visit + 1) % eval_every == 0:
                 mx.async_eval(h)
         if self._reference_visits:
             capture[loopcd.REFERENCE] = self._readout(h, blocks)
@@ -1466,6 +1496,7 @@ class Inkling2TextModel(nn.Module):
 
 class Model(nn.Module):
     affine8_kv_attention = True
+    affine4_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
