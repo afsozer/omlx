@@ -1502,6 +1502,20 @@ def _gather_kv_rows_token_major(kv: mx.array, indices: mx.array) -> mx.array:
     return gathered.transpose(*axes)
 
 
+def _use_bf16_indexer_gemm(queries: mx.array, pooled_keys: mx.array) -> bool:
+    """Use native 16-bit GEMM (FP32 accumulate) instead of casting pooled_keys to FP32.
+
+    Eliminates a 2x memory traffic copy of ``pooled_keys`` on every QSA layer
+    (e.g. 64 MiB -> 128 MiB per layer at 1M context = ~4.5 GB/tok saved) while
+    returning FP32 scores compatible with all downstream top-k/radix kernels.
+    """
+    return (
+        os.environ.get("OMLX_QSA_INDEXER_BF16", "1") != "0"
+        and queries.dtype == pooled_keys.dtype
+        and queries.dtype in (mx.bfloat16, mx.float16)
+    )
+
+
 def _portable_indexer_head_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -1510,9 +1524,15 @@ def _portable_indexer_head_scores(
     """FP32 query-head/block products ``[B, T, H, blocks]``."""
 
     batch, query_tokens, query_heads, _ = queries.shape
-    # Flatten the query-token and index-head axes so MLX emits one FP32 GEMM
-    # for the chunk instead of a broadcasted batch of tiny matmuls.  Each
-    # output dot product and the following head reduction are unchanged.
+    # Flatten the query-token and index-head axes so MLX emits one GEMM
+    # for the chunk instead of a broadcasted batch of tiny matmuls.
+    if _use_bf16_indexer_gemm(queries, pooled_keys):
+        return (
+            queries.reshape(batch, query_tokens * query_heads, head_dim)
+            @ pooled_keys.swapaxes(-1, -2)
+        ).astype(mx.float32).reshape(
+            batch, query_tokens, query_heads, pooled_keys.shape[1]
+        )
     return (
         queries.astype(mx.float32).reshape(
             batch, query_tokens * query_heads, head_dim
