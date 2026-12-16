@@ -818,6 +818,10 @@ class _MtpStats:
     copy_cycles: int = 0
     copy_drafted: int = 0
     copy_accepted: int = 0
+    # Cycles whose MTP/DSpark drafts were anchor-extended with SAM suffix tokens.
+    anchor_cycles: int = 0
+    anchor_drafted: int = 0
+    anchor_accepted: int = 0
     # Component-level timings. Help diagnose where MTP overhead comes from
     # when accept rate is healthy but wall-clock throughput isn't.
     backbone_ms: float = 0.0  # cumulative time inside the 2-token verify forward
@@ -912,6 +916,7 @@ class _MtpState:
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
     copy_untimed: bool = False
+    anchor_ext_len: int = 0
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -1091,6 +1096,7 @@ def _drop_mtp_state(
     state = getattr(gen_batch, "_omlx_mtp_state", None)
     if state is None:
         return None
+    _commit_state_session(state)
     if log_stats:
         try:
             _log_mtp_stats(
@@ -1153,6 +1159,7 @@ def _drop_mtp_batch_state(
     batched_head.flush(batch_state)
     if log_stats:
         for state in list(batch_state.states.values()):
+            _commit_state_session(state)
             try:
                 _log_mtp_stats(
                     getattr(state, "uid", "?"),
@@ -1161,6 +1168,9 @@ def _drop_mtp_batch_state(
                 )
             except Exception:
                 pass
+    else:
+        for state in list(batch_state.states.values()):
+            _commit_state_session(state)
     try:
         delattr(gen_batch, "_omlx_mtp_batch_state")
     except AttributeError:
@@ -1194,6 +1204,8 @@ def _drop_invalid_mtp_batch_state(
     removed = set(old_uids or []) - keep
     for uid in removed:
         state = batch_state.states.pop(uid, None)
+        if state is not None:
+            _commit_state_session(state)
         if state is not None and log_empty:
             try:
                 _log_mtp_stats(uid, state.stats, reason)
@@ -4022,7 +4034,9 @@ def _emit_ragged_responses(
             keep.append(idx)
 
     for uid in finished_uids:
-        batch_state.states.pop(uid, None)
+        st = batch_state.states.pop(uid, None)
+        if st is not None:
+            _commit_state_session(st)
     if len(keep) < len(gen_batch.uids):
         gen_batch.filter(keep)
     return responses
@@ -4297,6 +4311,11 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
         depth_str += (
             f" copy={stats.copy_accepted}/{stats.copy_drafted}"
             f" in {stats.copy_cycles}"
+        )
+    if stats.anchor_cycles:
+        depth_str += (
+            f" anchor={stats.anchor_accepted}/{stats.anchor_drafted}"
+            f" in {stats.anchor_cycles}"
         )
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
     logger.info(
@@ -4663,6 +4682,44 @@ def _tokens_to_commit_boundary(gen_batch):
     return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
 
 
+def _commit_state_session(state: Optional[_MtpState]) -> None:
+    copier = getattr(state, "context_copy", None)
+    commit = getattr(copier, "commit_to_session", None)
+    if commit is not None:
+        try:
+            commit()
+        except Exception:
+            pass
+
+
+def _model_session_key(model: Any) -> str:
+    lang = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or model
+    )
+    args = getattr(lang, "args", None) or getattr(model, "args", None)
+    mtype = getattr(args, "model_type", None) or type(lang).__name__
+    vocab = getattr(args, "vocab_size", 0) or 0
+    return f"{mtype}:{vocab}"
+
+
+def _model_is_moe(model: Any) -> bool:
+    lang = (
+        getattr(model, "_language_model", None)
+        or getattr(model, "language_model", None)
+        or model
+    )
+    args = getattr(lang, "args", None) or getattr(model, "args", None)
+    if args is None:
+        return False
+    for attr in ("num_experts", "n_routed_experts", "num_local_experts"):
+        val = getattr(args, attr, 0) or 0
+        if int(val) > 1:
+            return True
+    return False
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4685,7 +4742,7 @@ def _context_copy_drafts(
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
-        state.context_copy = _context_copy.ContextCopy(
+        state.context_copy = _context_copy.make_context_copy(
             wide_window=(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
@@ -4694,6 +4751,8 @@ def _context_copy_drafts(
             wide_after_one_window=getattr(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
+            session_key=_model_session_key(gen_batch.model),
+            is_moe=_model_is_moe(gen_batch.model),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4722,6 +4781,84 @@ def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
 
     ids = mx.array(copied, dtype=mx.int32)[:, None]
     return SparseDraftQ(ids, mx.zeros(ids.shape, dtype=mx.float32), vocab)
+
+
+def _append_anchor_draft_q(draft_accept_lps: Any, ext: List[int], vocab: int) -> Any:
+    """Append exact one-hot draft distributions for anchor-extended suffix tokens."""
+    import mlx.core as mx
+
+    if not draft_accept_lps or not ext:
+        return draft_accept_lps
+    e = len(ext)
+    ext_arr = mx.array(ext, dtype=mx.int32)
+    if isinstance(draft_accept_lps, SparseDraftQ):
+        c = int(draft_accept_lps.ids.shape[1])
+        v = int(draft_accept_lps.vocab)
+        if c == 1:
+            ext_ids = ext_arr[:, None]
+            ext_lp = mx.zeros((e, 1), dtype=mx.float32)
+        else:
+            pad_id = (ext_arr + 1) % max(v, 2)
+            ext_ids = mx.concatenate(
+                [ext_arr[:, None], mx.broadcast_to(pad_id[:, None], (e, c - 1))],
+                axis=1,
+            )
+            ext_lp = mx.concatenate(
+                [
+                    mx.zeros((e, 1), dtype=mx.float32),
+                    mx.full((e, c - 1), -float("inf"), dtype=mx.float32),
+                ],
+                axis=1,
+            )
+        return SparseDraftQ(
+            mx.concatenate([draft_accept_lps.ids, ext_ids], axis=0),
+            mx.concatenate([draft_accept_lps.logq, ext_lp], axis=0),
+            v,
+        )
+    q_list = list(draft_accept_lps)
+    v = int(q_list[0].shape[-1]) if q_list else int(vocab)
+    neg_inf = mx.full((v,), -float("inf"), dtype=mx.float32)
+    zero = mx.zeros((1,), dtype=mx.float32)
+    for tok in ext:
+        q_list.append(
+            mx.put_along_axis(
+                neg_inf, mx.array([int(tok)], dtype=mx.int32), zero, axis=-1
+            )
+        )
+    return q_list
+
+
+def _maybe_anchor_extend_drafts(
+    gen_batch: Any,
+    state: _MtpState,
+    committed_ids: List[int],
+    is_greedy: bool,
+    vocab: int,
+) -> None:
+    """Extend MTP/DSpark drafts with SAM suffix tokens when tail+draft locks on."""
+    import mlx.core as mx
+
+    copier = state.context_copy
+    if copier is None or state.drafts is None or state.copy_drafts:
+        return
+    base_k = int(state.drafts.shape[0])
+    room = (
+        gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
+    )
+    if not copier.should_try_anchor_extend(base_k, room):
+        return
+    draft_list = [int(t) for t in state.drafts.tolist()]
+    ext = copier.propose_anchored_extension(draft_list, room)
+    if not ext:
+        return
+    ext_arr = mx.array(ext, dtype=mx.uint32)
+    state.drafts = mx.concatenate([state.drafts, ext_arr])
+    if not is_greedy and state.draft_accept_lps:
+        state.draft_accept_lps = _append_anchor_draft_q(
+            state.draft_accept_lps, ext, vocab
+        )
+    state.anchor_ext_len = len(ext)
+    mx.async_eval(state.drafts)
 
 
 _MISSING_CYCLE_INPUTS = "chain cycle entered without next_main / drafts"
@@ -4787,10 +4924,20 @@ def _run_verify_cycle_chain(
     if (
         drafter is not None
         and verify_result is None
-        and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
+        and not (
+            state.copy_drafts
+            and (
+                int(state.drafts.shape[0]) > drafter.depth
+                or isinstance(state.context_copy, _context_copy.SamContextCopy)
+            )
+        )
+        and not (
+            state.anchor_ext_len > 0 and int(state.drafts.shape[0]) > drafter.depth
+        )
     ):
         # A shared verify was already built from the drafts it was given. A
-        # copy longer than the block is not the drafter's block to clip.
+        # copy or anchor-extended window longer than the block is not the
+        # drafter's block to clip.
         _clip_block_drafts(
             state,
             state.controller.cur if state.controller is not None else state.depth,
@@ -4799,6 +4946,8 @@ def _run_verify_cycle_chain(
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
+    anchor_ext = state.anchor_ext_len if not copy_cycle else 0
+    base_k = max(0, k - anchor_ext) if anchor_ext > 0 else k
     cycle_t0 = time.perf_counter()
 
     inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
@@ -5080,18 +5229,26 @@ def _run_verify_cycle_chain(
         state.context_copy.observe(m, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
-        depth = max(state.depth, k)
+        rec_k = base_k if anchor_ext > 0 else k
+        rec_m = min(m, rec_k)
+        depth = max(state.depth, rec_k)
         if len(state.stats.depth_drafted) < depth:
             pad = depth - len(state.stats.depth_drafted)
             state.stats.depth_drafted.extend([0] * pad)
             state.stats.depth_accepted.extend([0] * pad)
-        for j in range(k):
+        for j in range(rec_k):
             state.stats.depth_drafted[j] += 1
-            if j < m:
+            if j < rec_m:
                 state.stats.depth_accepted[j] += 1
             else:
                 break
-        state.stats.accepts += m
+        state.stats.accepts += rec_m
+        if anchor_ext > 0:
+            state.stats.anchor_cycles += 1
+            state.stats.anchor_drafted += anchor_ext
+            state.stats.anchor_accepted += max(0, m - rec_k)
+            if state.context_copy is not None:
+                state.context_copy.observe_anchor(m, rec_k, anchor_ext)
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
@@ -5115,6 +5272,7 @@ def _run_verify_cycle_chain(
         if procs is not None:
             prev_buf = gen_batch._token_context[0].tokens
         state.copy_drafts = False
+        state.anchor_ext_len = 0
         # A block drafter's row may verify a copy of a repeated stretch of the
         # context instead of its block; only a copy that fills the block does.
         copied = []
@@ -5128,6 +5286,10 @@ def _run_verify_cycle_chain(
             )
         if drafter is not None and predrafted and m == m_gpu:
             drafter.adopt_predraft(state, m + 1)
+            if not copied and sync is None and getattr(drafter, "context_copy", False):
+                _maybe_anchor_extend_drafts(
+                    gen_batch, state, committed_ids, is_greedy, combined_lp.shape[-1]
+                )
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
@@ -5137,6 +5299,10 @@ def _run_verify_cycle_chain(
                 drafter.extend_context(state, rows_hidden)
             elif draft_jobs is None:
                 drafter.draft([job])
+                if sync is None and getattr(drafter, "context_copy", False):
+                    _maybe_anchor_extend_drafts(
+                        gen_batch, state, committed_ids, is_greedy, combined_lp.shape[-1]
+                    )
             else:
                 draft_jobs.append(job)
         elif draft_jobs is None:
@@ -5150,6 +5316,10 @@ def _run_verify_cycle_chain(
                 depth=0 if copied else None,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
+            if not copied and sync is None:
+                _maybe_anchor_extend_drafts(
+                    gen_batch, state, committed_ids, is_greedy, combined_lp.shape[-1]
+                )
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
@@ -5168,7 +5338,7 @@ def _run_verify_cycle_chain(
     def finish(shared_commit_ms=0.0):
         finish_t0 = time.perf_counter()
         note_block = getattr(state.controller, "note_block", None)
-        if note_block is not None and not copy_cycle:
+        if note_block is not None and not copy_cycle and anchor_ext == 0:
             note_block(state, k, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
@@ -5193,7 +5363,9 @@ def _run_verify_cycle_chain(
             and getattr(state.controller, "observe_before_draft", False)
         )
         if observed:
-            state.controller.observe(k, m, 0.0, time_sample=False)
+            obs_k = base_k if anchor_ext > 0 else k
+            obs_m = min(m, obs_k)
+            state.controller.observe(obs_k, obs_m, 0.0, time_sample=False)
         if draft_first:
             draft_next()
         t0 = time.perf_counter()
@@ -5221,14 +5393,16 @@ def _run_verify_cycle_chain(
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
             if not observed:
+                obs_k = base_k if anchor_ext > 0 else k
+                obs_m = min(m, obs_k)
                 state.controller.observe(
-                    k,
-                    m,
+                    obs_k,
+                    obs_m,
                     accept_ms
                     + (time.perf_counter() - finish_t0) * 1000
                     + verify_ms
                     + shared_commit_ms,
-                    time_sample=not keepalive and not untimed,
+                    time_sample=not keepalive and not untimed and anchor_ext == 0,
                 )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,
@@ -5285,6 +5459,7 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     # The drafts below replace any copied window.
     state.copy_drafts = False
+    state.anchor_ext_len = 0
     t0 = time.perf_counter()
     sync = _cluster_mtp(gen_batch.model)
     if drafter is not None:
@@ -5656,6 +5831,7 @@ def _emit_response(
         # Drop state *before* filter([]) so the patched_filter epilogue
         # doesn't double-log when the standard finish path already logged.
         if hasattr(gen_batch, "_omlx_mtp_state"):
+            _commit_state_session(getattr(gen_batch, "_omlx_mtp_state", None))
             try:
                 delattr(gen_batch, "_omlx_mtp_state")
             except AttributeError:
