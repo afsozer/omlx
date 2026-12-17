@@ -2768,12 +2768,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 and cache.offset + x.shape[1] > self.indexer.token_budget
             ):
                 return False
-            if cache.offset and (
-                cache.index_keys is None
-                or cache.index_position_ids is None
-                or cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
+            if cache.offset and not cache.has_aligned_indexer(cache.offset):
                 return False
             return (
                 position_ids is None
@@ -3123,11 +3118,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if cache.offset and not cache.has_aligned_indexer(cache.offset):
             return False
-        return (
-            True
-            if type(cache) is QSAQuantizedKVCache
-            else cache.offset + x.shape[1] > self.indexer.token_budget
-        )
+        return cache.offset + x.shape[1] > self.indexer.token_budget
 
     def _row_exact_gathered_verify(
         self,
