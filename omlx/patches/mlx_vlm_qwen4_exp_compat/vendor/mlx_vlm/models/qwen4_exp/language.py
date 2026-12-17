@@ -2521,8 +2521,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
-            and qwen4_gathered_prefill_route(
-                x.shape[1], cache.offset, self.indexer.token_budget
+            and (
+                qwen4_gathered_prefill_route(
+                    x.shape[1], cache.offset, self.indexer.token_budget
+                )
+                or (
+                    os.environ.get("OMLX_QSA_SMALL_GATHERED", "1") != "0"
+                    and x.shape[1] >= 2
+                    and cache.offset > max(4096, self.indexer.token_budget)
+                )
             )
         ):
             return False
@@ -8514,7 +8521,11 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_mtp_cache(self):
         mtp = self.get_mtp_module()
-        return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
+        if mtp is None:
+            return []
+        if os.environ.get("OMLX_MTP_KV_Q4", "1") != "0":
+            return [QSAQuantizedKVCache(group_size=64, bits=4) for _ in mtp.layers]
+        return [QSAKVCache() for _ in mtp.layers]
 
     def make_cache(self):
         caches = []
