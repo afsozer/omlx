@@ -3185,9 +3185,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries, bank, self.indexer.head_dim
             )
 
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache)
-        kv_group_size = cache.group_size if quantized_cache else None
-        kv_bits = cache.bits if quantized_cache else None
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
@@ -8121,7 +8118,11 @@ class Qwen4ExpModel(nn.Module):
             if T <= 1:
                 if not is_prefill:
                     loop.record_stats(p1=B * L, p2=0, p3=0)
-            elif B == 1 and (L == 1 or target_verify):
+            elif (
+                B == 1
+                and (L == 1 or target_verify)
+                and not any(m[0] for m in pre_qsa_meta.values())
+            ):
                 # --- Fast decode (L=1) & per-row sparse MTP verify (L=2..16) ---
                 # Pre-build gathered QSA snapshots lazily (empty when <=2048 dense)
                 # so syn1 and tail copies resolve in ONE single GPU sync!
@@ -8288,6 +8289,16 @@ class Qwen4ExpModel(nn.Module):
 
                     m_prev = s_0
                     done2 = None
+                    # Pass 1..T-1 are scratch passes whose cache mutations are
+                    # discarded in finally:. Suspend any active speculative
+                    # transaction so ArraysCache.record_speculative_window only
+                    # records the committed Pass-0 Anchor update.
+                    saved_spec = {}
+                    for idx in pre_gdn_states:
+                        c_lin = core_caches[idx]
+                        if getattr(c_lin, "_speculation", None) is not None:
+                            saved_spec[idx] = c_lin._speculation
+                            c_lin._speculation = None
                     try:
                         for p in range(1, T):
                             if p == T - 1:
@@ -8381,6 +8392,8 @@ class Qwen4ExpModel(nn.Module):
                         # Commit Pass-1 Anchor state back into core_caches
                         for idx, p1_state in p1_gdn_states.items():
                             core_caches[idx].cache = list(p1_state)
+                        for idx, spec in saved_spec.items():
+                            core_caches[idx]._speculation = spec
                         for snap in qsa_snaps.values():
                             snap.restore_all()
         finally:
