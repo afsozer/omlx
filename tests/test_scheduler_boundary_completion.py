@@ -1066,6 +1066,10 @@ def test_repeated_prompt_keeps_displaced_tail_after_boundary_crossing(
         )
         assert raw3.cached_tokens == 10
         _assert_restored_matches_cold(model, scheduler, prefix, raw_prompt, 10)
+    finally:
+        scheduler.shutdown()
+
+
 def test_waiter_restores_prefix_published_by_live_prefill(mock_tokenizer, tmp_path):
     model, scheduler, prefix = _chunked_scheduler_rig(
         mock_tokenizer, tmp_path, "gdn", split=True
