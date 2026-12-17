@@ -241,6 +241,7 @@ _PACKED_CACHE_TYPES = (
     "BatchTurboQuantKVCache",
     *_AFFINE_CACHE_TYPES,
 )
+_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -445,7 +446,7 @@ def numerics_revision_for_model(model: Any) -> str | None:
         and getattr(getattr(module, "_config", None), "ced_prefill", False)
         for module in modules
     ):
-        revisions.add("ced-prefill-1")
+        revisions.add("ced-prefill-2")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).
@@ -545,14 +546,18 @@ def _block_turboquant_bits(
     if not layer_cache_types or not layer_meta_states:
         return None
     for i, cache_type in enumerate(layer_cache_types):
-        if cache_type not in _PACKED_CACHE_TYPES:
+        if cache_type in _PACKED_CACHE_TYPES:
+            bits_index = 1
+        elif cache_type in _QSA_QUANTIZED_CACHE_TYPES:
+            bits_index = 2
+        else:
             continue
         if i >= len(layer_meta_states):
             continue
         meta_state = layer_meta_states[i]
         if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
             try:
-                return float(meta_state[1])
+                return float(meta_state[bits_index])
             except (TypeError, ValueError):
                 return None
     return None
@@ -3116,8 +3121,14 @@ class PagedSSDCacheManager(CacheManager):
             expected_types is not None
             and expected_types != actual_types
             and (
-                any(name in _AFFINE_CACHE_TYPES for name in expected_types)
-                or any(name in _AFFINE_CACHE_TYPES for name in (actual_types or []))
+                any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in expected_types
+                )
+                or any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in (actual_types or [])
+                )
             )
         ):
             return f"layer cache types: expected {expected_types}, got {actual_types}"
@@ -4466,6 +4477,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4674,6 +4687,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -5716,7 +5731,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

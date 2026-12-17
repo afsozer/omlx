@@ -17,6 +17,7 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
@@ -660,7 +661,9 @@ def decode_block_selection_masks_rows(
     try:
         kernel = _DECODE_SELECT_KERNELS.get("mask_rows")
         if kernel is None:
-            kernel = mx.fast.metal_kernel(
+            kernel = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name="omlx_qwen4_qsa_decode_select_mask_rows",
                 input_names=["head_scores", "divisor", "past_len"],
                 output_names=["masks"],
@@ -750,7 +753,9 @@ def decode_block_selection_scores_masks(
     try:
         kernel = _DECODE_SELECT_KERNELS.get("scores_mask_rows")
         if kernel is None:
-            kernel = mx.fast.metal_kernel(
+            kernel = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name="omlx_qwen4_qsa_decode_score_select_masks",
                 input_names=["iq", "pk", "divisor", "past_len"],
                 output_names=["masks"],
@@ -1321,14 +1326,18 @@ def masked_decode_sdpa_rows(
             with _DECODE_SDPA_LOCK:
                 kernels = _DECODE_SDPA_ROWS_KERNELS
                 if kernels is None:
-                    pass_1 = mx.fast.metal_kernel(
+                    pass_1 = live_rows.kernel(
+                        row="int(threadgroup_position_in_grid.y) * RPB",
+                        rows=lambda launch: launch["output_shapes"][0][0],
                         name="omlx_qwen4_masked_decode_sdpa_rows_1",
                         input_names=["queries", "keys", "values", "masks", "scale"],
                         output_names=["partials", "sums", "maxs"],
                         source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
                         ensure_row_contiguous=False,
                     )
-                    pass_2 = mx.fast.metal_kernel(
+                    pass_2 = live_rows.kernel(
+                        row="int(threadgroup_position_in_grid.y)",
+                        rows=live_rows.grid_rows(1),
                         name="omlx_qwen4_masked_decode_sdpa_rows_2",
                         input_names=["partials", "sums", "maxs", "gate"],
                         output_names=["out"],
@@ -2213,12 +2222,14 @@ def contiguous_causal_gathered_qsa(
             *(mx.contiguous(x) for x in keys),
             group_size=kv_group_size,
             bits=kv_bits,
-        ).astype(queries.dtype)
+            dtype=queries.dtype,
+        )
         values = mx.dequantize(
             *(mx.contiguous(x) for x in values),
             group_size=kv_group_size,
             bits=kv_bits,
-        ).astype(queries.dtype)
+            dtype=queries.dtype,
+        )
         quantized_kv = False
     elif quantized_kv and not nax_q4_ready and key_tokens > 16384:
         # Stay strictly below _TOKEN_MAJOR_MIN_QUERIES (32) so 16K..128K
@@ -2386,6 +2397,14 @@ def contiguous_causal_gathered_qsa(
     return mx.concatenate(outputs, axis=1)
 
 
+def batched_block_scores(index_queries, pooled_index_keys, indexer_head_dim):
+    """Score completed blocks using MLX's FP32 reduction for this query shape."""
+    scores = index_queries.astype(mx.float32) @ pooled_index_keys[:, None].astype(
+        mx.float32
+    ).swapaxes(-1, -2)
+    return mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer_head_dim)
+
+
 def batched_causal_block_selection(
     index_queries: mx.array,
     pooled_index_keys: mx.array,
@@ -2412,10 +2431,7 @@ def batched_causal_block_selection(
     batch, _, length, _ = index_queries.shape
     blocks = pooled_index_keys.shape[1]
     complete = visible // ratio
-    scores = index_queries.astype(mx.float32) @ pooled_index_keys[:, None].astype(
-        mx.float32
-    ).swapaxes(-1, -2)
-    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer_head_dim)
+    scores = batched_block_scores(index_queries, pooled_index_keys, indexer_head_dim)
     scores = mx.where(
         mx.arange(blocks)[None, None] < complete[..., None], scores, -mx.inf
     )
@@ -2442,6 +2458,7 @@ def batched_causal_block_selection(
 
 
 __all__ = [
+    "batched_block_scores",
     "batched_causal_block_selection",
     "contiguous_causal_gathered_qsa",
     "contiguous_causal_gathered_qsa_decode",
