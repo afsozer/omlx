@@ -80,10 +80,11 @@ _SOURCE = """
                 const int n = tile * 32 + 16 * f + fm + 8 * i;
                 if (PACKED) {
                     const ulong at = ulong(n / TILE_N) * GROUPS * TILE_N;
+                    const ulong sat = QUAD ? (at >> 2) : at;
                     const int col = n % TILE_N;
                     wrow[f][i] = w + (at + col) * 32 + 8 * q4;
-                    srow[f][i] = sc + at + col * 4;
-                    brow[f][i] = bi + at + col * 4;
+                    srow[f][i] = sc + sat + (QUAD ? col : col * 4);
+                    brow[f][i] = bi + sat + (QUAD ? col : col * 4);
                 } else {
                     wrow[f][i] = w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
                     srow[f][i] = sc + ulong(n) * GROUPS;
@@ -123,7 +124,9 @@ _SOURCE = """
                             wv[f][i][h] = lo | (hi << 16);
                         }
                     }
-                    const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
+                    const int at = PACKED
+                        ? (QUAD ? (g >> 2) * TILE_N : (g >> 2) * TILE_N * 4 + (g & 3))
+                        : g;
                     s[f][i] = float(srow[f][i][at]);
                     b[f][i] = float(brow[f][i][at]);
                 }
@@ -313,6 +316,7 @@ def skinny_qmm(
     *,
     bits: int,
     packed: bool = False,
+    quad: bool = False,
     tile_n: int = 128,
     parts: int | None = None,
     row_frags: int | None = None,
@@ -322,7 +326,7 @@ def skinny_qmm(
 
     ``finish`` names a kernel that stores its Metal expression of the output ``v``.
     """
-    layout = [("PACKED", int(packed)), ("TILE_N", tile_n)]
+    layout = [("PACKED", int(packed)), ("QUAD", int(quad)), ("TILE_N", tile_n)]
     shapes = ((N, bits),)
     return _launch(
         x2, [w, scales, biases], K, shapes, layout, parts, row_frags, finish
@@ -345,7 +349,7 @@ def multiply(x2: mx.array, linears) -> list[mx.array]:
     weights = [a for one in linears for a in (one.weight, one.scales, one.biases)]
     shapes = tuple((int(one.scales.shape[0]), int(one.bits)) for one in linears)
     columns = sum(n for n, _ in shapes) * -(-rows // (16 * frags))
-    layout = [("PACKED", 0), ("TILE_N", 128)]
+    layout = [("PACKED", 0), ("QUAD", 0), ("TILE_N", 128)]
     return _launch(x2, weights, width, shapes, layout, max(4, split(columns)), frags)
 
 

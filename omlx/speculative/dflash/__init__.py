@@ -463,11 +463,15 @@ def load_dflash_drafter(
             )
     max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
     block = resolve_block_size(model, block_size, max_rows)
-    sizes_verify = adaptive and block_size is None and reports_confidence(model)
+    sizes_verify = (
+        adaptive
+        and (block_size is None or int(block_size) == 8)
+        and reports_confidence(model)
+    )
     sized_block = None
     if sizes_verify and getattr(model.config, "is_causal", False):
         sized_block = resolve_block_size(model, model.config.block_size, max_rows)
-    elif sizes_verify:
+    elif sizes_verify and block_size is None:
         sized_block = min(_READ_WIDE_BLOCK, int(max_rows or _READ_WIDE_BLOCK))
     mx.eval(model.parameters())
     if qwen35_packed_linear.enabled(target_model):
@@ -504,6 +508,7 @@ def load_dflash_drafter(
     if getattr(language_model, "model_type", None) in _CONTEXT_COPY_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
+    drafter.bind_atem_tokenizer(tokenizer)
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,

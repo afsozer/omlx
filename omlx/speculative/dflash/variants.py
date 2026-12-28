@@ -73,8 +73,22 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
             or getattr(type(attn), "_project_kv", None) is DFlashAttention._project_kv
         ):
             project = qwen35_verify_qmm.project
-            queries, *block = project(x, attn.q_proj, attn.k_proj, attn.v_proj)
-            return (queries, *project(context, attn.k_proj, attn.v_proj), *block)
+            queries = project(x, attn.q_proj)[0]
+            width = int(context.shape[1])
+            if width > 0:
+                ctx_in = context if context.dtype == x.dtype else context.astype(x.dtype)
+                k_all, v_all = project(
+                    mx.concatenate([ctx_in, x], axis=1), attn.k_proj, attn.v_proj
+                )
+                return (
+                    queries,
+                    k_all[:, :width],
+                    v_all[:, :width],
+                    k_all[:, width:],
+                    v_all[:, width:],
+                )
+            k_blk, v_blk = project(x, attn.k_proj, attn.v_proj)
+            return (queries, k_blk[:, :0], v_blk[:, :0], k_blk, v_blk)
         return (attn.q_proj(x), *project_kv(context), *project_kv(x))
     # One read of the fused weight serves the context and the block rows.
     width = int(context.shape[1])

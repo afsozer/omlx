@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -18,16 +21,16 @@ from ...custom_kernels.nax import is_nax_available
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from ...utils.gpu_timing import faster_on_this_gpu
-from . import kernels, selection, variants
+from . import atem_jump, fast_weight, kernels, selection, variants
 from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
 from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
 # Finished requests whose drafter context stays available for prefix hits.
-_KEPT_REQUESTS = 32
+_KEPT_REQUESTS = max(1, int(os.environ.get("OMLX_DFLASH_KEPT_REQUESTS", "4") or 4))
 _KEPT_QUANT_BITS = 4
 _KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
-_RELEASED_ROWS = 32
+_RELEASED_ROWS = max(4, int(os.environ.get("OMLX_DFLASH_RELEASED_ROWS", "8") or 8))
 # metal: the matrix kernels compute rows in whole tiles of 8 or 16.
 _SHARED_BLOCK_ROWS = 8
 _SHARED_DRAFT_ROWS = 24
@@ -102,6 +105,7 @@ class _Predraft:
     unfed: list[int]
     proposals: list[tuple]
     contexts: list[mx.array] = field(default_factory=list)
+    fast_weight_records: list[tuple[mx.array, mx.array, mx.array]] = field(default_factory=list)
 
 
 def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
@@ -192,6 +196,44 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        # Optional Moonshot A prototypes (default OFF via env flags).
+        self.fast_weight: fast_weight.FastWeightAdapter | None = None
+        if fast_weight.enabled() and hasattr(model, "candidate_selector"):
+            sel = model.candidate_selector
+            pcb = getattr(getattr(sel, "predecessor_codebook", None), "weight", None)
+            if pcb is not None:
+                self.fast_weight = fast_weight.FastWeightAdapter(
+                    int(model.config.hidden_size), int(pcb.shape[-1])
+                )
+        self.atem_jumper: atem_jump.AtemSkeletonJumper | None = None
+        if atem_jump.enabled() and getattr(vocabulary, "tokenizer", None) is not None:
+            self.atem_jumper = atem_jump.AtemSkeletonJumper(vocabulary.tokenizer)
+
+    def bind_atem_tokenizer(self, tokenizer: Any) -> None:
+        """Attach tokenizer for optional ``OMLX_DFLASH_ATEM_JUMP=1``."""
+        if atem_jump.enabled() and tokenizer is not None and self.atem_jumper is None:
+            self.atem_jumper = atem_jump.AtemSkeletonJumper(tokenizer)
+
+    def register_atem_tools(self, request_id: Any, tools: Sequence[dict] | None) -> None:
+        if self.atem_jumper is not None:
+            self.atem_jumper.register_tools(request_id, tools)
+
+    def maybe_atem_jump(
+        self,
+        recent_token_ids: Sequence[int],
+        *,
+        request_id: Any = None,
+        position: int | None = None,
+    ) -> list[int] | None:
+        if self.atem_jumper is None:
+            return None
+        return self.atem_jumper.propose(
+            recent_token_ids, request_id=request_id, position=position
+        )
+
+    def note_atem_miss(self, request_id: Any, position: int) -> None:
+        if self.atem_jumper is not None:
+            self.atem_jumper.note_miss(request_id, position)
 
     @property
     def window(self) -> int:
@@ -523,6 +565,8 @@ class DFlashDrafter:
         self._request_seeds.pop(request_id, None)
         self._request_starts.pop(request_id, None)
         self._request_restored.pop(request_id, None)
+        if self.atem_jumper is not None:
+            self.atem_jumper.forget(request_id)
         uid = self._request_uids.pop(request_id, None)
         if uid is None:
             return
@@ -564,6 +608,65 @@ class DFlashDrafter:
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)
 
+    def save_kept_sidecar(self, request_id: str, path: str | Path) -> bool:
+        """Persist a finished request's quantized DFlash context ring to SSD."""
+        kept = self._kept.get(request_id)
+        if kept is None:
+            return False
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tensors: dict[str, mx.array] = {}
+        is_quant = isinstance(kept.context, tuple)
+        if is_quant:
+            w, s, b = kept.context
+            tensors["w"], tensors["s"], tensors["b"] = w, s, b
+        else:
+            tensors["h"] = kept.context
+        mx.save_safetensors(str(target), tensors)
+        meta = {
+            "tokens": kept.tokens,
+            "end": int(kept.end),
+            "dtype": str(kept.dtype),
+            "quantized": is_quant,
+            "bits": _KEPT_QUANT_BITS,
+            "group_size": _KEPT_QUANT_GROUP_SIZE,
+            "cache_keys": [list(k) if isinstance(k, (list, tuple)) else k for k in kept.cache_keys],
+        }
+        target.with_suffix(target.suffix + ".json").write_text(json.dumps(meta))
+        return True
+
+    def load_kept_sidecar(self, request_id: str, path: str | Path) -> bool:
+        """Restore a persisted DFlash context ring into ``self._kept``."""
+        target = Path(path)
+        meta_path = target.with_suffix(target.suffix + ".json")
+        if not target.is_file() or not meta_path.is_file():
+            return False
+        meta = json.loads(meta_path.read_text())
+        tensors = mx.load(str(target))
+        if meta.get("quantized"):
+            ctx: mx.array | tuple[mx.array, mx.array, mx.array] = (
+                tensors["w"],
+                tensors["s"],
+                tensors["b"],
+            )
+        else:
+            ctx = tensors["h"]
+        dtype_name = str(meta.get("dtype", "mlx.core.bfloat16")).split(".")[-1]
+        dtype = getattr(mx, dtype_name, mx.bfloat16)
+        cache_keys = tuple(
+            tuple(k) if isinstance(k, list) else k for k in (meta.get("cache_keys") or ())
+        )
+        self._kept[request_id] = _KeptContext(
+            tokens=list(meta["tokens"]),
+            context=ctx,
+            end=int(meta["end"]),
+            dtype=dtype,
+            cache_keys=cache_keys,
+        )
+        while len(self._kept) > _KEPT_REQUESTS:
+            self._kept.popitem(last=False)
+        return True
+
     @contextmanager
     def decode_scope(self, uids: Iterable[Any]):
         previous = self.scope_uids
@@ -580,6 +683,8 @@ class DFlashDrafter:
         if forget is not None:
             # Recurrent Markov heads keep per-row state between blocks.
             forget(uids)
+        if self.fast_weight is not None:
+            self.fast_weight.forget(uids)
         for uid in uids:
             row = self._rows.pop(uid, None)
             if row is None:
@@ -604,12 +709,40 @@ class DFlashDrafter:
         self._uid_requests.clear()
         self._released.clear()
 
+    def observe_rejection(
+        self,
+        uid: Any,
+        *,
+        position: int = 0,
+        target_token: int,
+        rejected_token: int,
+        predecessor_token: int | None = None,
+        h_draft: mx.array | None = None,
+    ) -> bool:
+        """Steer optional online fast-weight adapter on first rejected draft."""
+        if self.fast_weight is None:
+            return False
+        selector = getattr(self.model, "candidate_selector", None)
+        if selector is None:
+            return False
+        return self.fast_weight.observe_rejection(
+            uid,
+            selector,
+            h_draft=h_draft,
+            position=position,
+            predecessor_token=predecessor_token,
+            target_token=target_token,
+            rejected_token=rejected_token,
+        )
+
     def clear(self) -> None:
         self.reset_rows()
         self._request_seeds.clear()
         self._request_starts.clear()
         self._request_restored.clear()
         self._kept.clear()
+        if self.fast_weight is not None:
+            self.fast_weight.clear()
 
     def _remember(self, row: _RowContext, context: mx.array) -> None:
         """Keep the newest ring_slots projected rows of a fed context."""
@@ -799,6 +932,15 @@ class DFlashDrafter:
             )
             tokens, accept_lps = pre.proposals[idx]
             self._commit_proposals(state, tokens, accept_lps)
+            if self.fast_weight is not None and idx < len(pre.fast_weight_records):
+                dh, anc, toks_arr = pre.fast_weight_records[idx]
+                anc_id = int(anc.reshape(-1)[0].item())
+                draft_ids = (
+                    tuple(int(t) for t in toks_arr.reshape(-1).tolist())
+                    if isinstance(toks_arr, mx.array)
+                    else ()
+                )
+                self.fast_weight.record_draft(state.uid, dh, anc_id, draft_ids)
 
     def discard_predraft(self) -> None:
         self._predraft = None
@@ -1213,6 +1355,8 @@ class DFlashDrafter:
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
                 rows=head_rows,
+                fast_weight_adapter=self.fast_weight,
+                fast_weight_keys=uids if self.fast_weight is not None else None,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
@@ -1221,12 +1365,26 @@ class DFlashDrafter:
                     if self.valid_vocab_size is not None
                     else logits
                 )
-                tokens = selector.select(
-                    draft_hidden, search_logits, anchors, selection.greedy_proposals
-                )
+                if self.fast_weight is not None:
+                    proposals = selection.select_sampled(
+                        selector,
+                        draft_hidden,
+                        logits,
+                        anchors,
+                        samplers,
+                        post_softcap=self.post_softcap,
+                        valid_vocab_size=self.valid_vocab_size,
+                        fast_weight_adapter=self.fast_weight,
+                        fast_weight_keys=uids,
+                    )
+                else:
+                    tokens = selector.select(
+                        draft_hidden, search_logits, anchors, selection.greedy_proposals
+                    )
+                    proposals = [(tokens[i : i + 1], []) for i in range(batch)]
             else:
                 tokens = selection.greedy_proposals(logits)
-            proposals = [(tokens[i : i + 1], []) for i in range(batch)]
+                proposals = [(tokens[i : i + 1], []) for i in range(batch)]
         elif selector is not None:
             proposals = selection.select_sampled(
                 selector,
@@ -1236,9 +1394,34 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                fast_weight_adapter=self.fast_weight,
+                fast_weight_keys=uids if self.fast_weight is not None else None,
             )
         else:
             proposals = selection.sample_positions(logits, samplers)
+        fw_records = []
+        if self.fast_weight is not None:
+            if commit:
+                anchor_list = anchors.tolist()
+                for idx, uid in enumerate(uids):
+                    toks = proposals[idx][0]
+                    draft_ids = (
+                        tuple(int(t) for t in toks.reshape(-1).tolist())
+                        if isinstance(toks, mx.array)
+                        else ()
+                    )
+                    self.fast_weight.record_draft(
+                        uid, draft_hidden[idx], int(anchor_list[idx]), draft_ids
+                    )
+            else:
+                for idx in range(batch):
+                    fw_records.append(
+                        (
+                            mx.stop_gradient(draft_hidden[idx]),
+                            mx.stop_gradient(anchors[idx]),
+                            proposals[idx][0],
+                        )
+                    )
         if not commit:
             self._predraft = _Predraft(
                 uids=tuple(uids),
@@ -1249,5 +1432,6 @@ class DFlashDrafter:
                 unfed=[],
                 proposals=proposals,
                 contexts=[h_ctx[i : i + 1, :n] for i, n in enumerate(lengths)],
+                fast_weight_records=fw_records,
             )
         return proposals

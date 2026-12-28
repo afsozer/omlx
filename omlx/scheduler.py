@@ -4718,7 +4718,7 @@ class Scheduler:
             return False
         if getattr(getattr(self, "model", None), "affine8_kv_attention", False) is True:
             allowed_schemes = (
-                ("affine8", "affine4", "affine4_v2")
+                ("affine8", "affine4", "affine4_v2", "affine4_hybrid")
                 if getattr(getattr(self, "model", None), "affine4_kv_attention", False)
                 is True
                 else ("affine8",)
@@ -4727,7 +4727,7 @@ class Scheduler:
                 return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
-            not in ("affine4", "affine8", "affine4_v2")
+            not in ("affine4", "affine8", "affine4_v2", "affine4_hybrid")
             and self._model_uses_attention_sinks()
         ):
             return False
@@ -4807,18 +4807,25 @@ class Scheduler:
         from .turboquant_kv import quantized_cache_class
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        cache_class = quantized_cache_class(scheme)
 
         kv_indices = [
             i for i, c in enumerate(prompt_cache) if _is_turboquant_kv_family_cache(c)
         ]
-        skip_last = self._turboquant_skip_last and len(kv_indices) > 1
+        total_kv = len(kv_indices)
+        kv_ordinals = {idx: ord_idx for ord_idx, idx in enumerate(kv_indices)}
+        skip_last = self._turboquant_skip_last and total_kv > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
         qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
+            cache_class = quantized_cache_class(
+                scheme,
+                kv_ordinal=kv_ordinals.get(i, 0),
+                total_kv_layers=total_kv,
+            )
+            layer_bits = cache_class.bits if scheme == "affine4_hybrid" else bits
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
                 "affine8",
@@ -4830,13 +4837,13 @@ class Scheduler:
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_class(bits=bits)
+                prompt_cache[i] = cache_class(bits=layer_bits)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
                 for c in cache_obj.caches:
                     if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(cache_class(bits=bits))
+                        new_caches.append(cache_class(bits=layer_bits))
                         converted += 1
                     else:
                         new_caches.append(c)
@@ -4860,18 +4867,25 @@ class Scheduler:
         from .turboquant_kv import quantized_cache_class
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        cache_class = quantized_cache_class(scheme)
 
         kv_indices = [
             i for i, c in enumerate(prompt_cache) if _is_turboquant_kv_family_cache(c)
         ]
-        skip_last = self._turboquant_skip_last and len(kv_indices) > 1
+        total_kv = len(kv_indices)
+        kv_ordinals = {idx: ord_idx for ord_idx, idx in enumerate(kv_indices)}
+        skip_last = self._turboquant_skip_last and total_kv > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
         qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
+            cache_class = quantized_cache_class(
+                scheme,
+                kv_ordinal=kv_ordinals.get(i, 0),
+                total_kv_layers=total_kv,
+            )
+            layer_bits = cache_class.bits if scheme == "affine4_hybrid" else bits
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
                 "affine8",
@@ -4890,7 +4904,7 @@ class Scheduler:
                     continue
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_class.from_cache(cache_obj, bits=bits)
+                prompt_cache[i] = cache_class.from_cache(cache_obj, bits=layer_bits)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
@@ -5033,7 +5047,7 @@ class Scheduler:
         if (
             getattr(self, "_turboquant_kv_bits", None) is not None
             and getattr(self, "_turboquant_kv_scheme", "turboquant")
-            in ("affine4", "affine8", "affine4_v2")
+            in ("affine4", "affine8", "affine4_v2", "affine4_hybrid")
             and self._turboquant_eligible(prompt_cache)
         ):
             with mx.stream(self._stream):
@@ -6718,6 +6732,8 @@ class Scheduler:
             return None
         keep_from = len(request.prompt_token_ids) - drafter.window
         if first_chunk:
+            if drafter.atem_jumper is not None and getattr(request, "tools", None):
+                drafter.register_atem_tools(request.request_id, request.tools)
             Scheduler._dflash_prepare_request(self, request, start)
         end = start + n_tokens
         if end <= keep_from:
@@ -18131,12 +18147,39 @@ class Scheduler:
                 )
             ):
                 scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-                affine_prefill = scheme in ("affine4", "affine8", "affine4_v2")
+                affine_prefill = scheme in (
+                    "affine4",
+                    "affine8",
+                    "affine4_v2",
+                    "affine4_hybrid",
+                )
                 if scheme == "affine4_v2":
                     # K: 4-bit + fp16 scale; V: 2-bit Lloyd-Max + fp16 scale
                     k_bpt = (head_dim * 4 + 31) // 32 * 4 + 2
                     v_bpt = (head_dim * 2 + 31) // 32 * 4 + 2
                     tq_dtype_size = (k_bpt + v_bpt) / (2.0 * head_dim)
+                elif scheme == "affine4_hybrid":
+                    from .affine4 import AFFINE4_HYBRID_TAIL_LAYERS
+
+                    k4v2_bpt = (
+                        (head_dim * 4 + 31) // 32 * 4
+                        + 2
+                        + (head_dim * 2 + 31) // 32 * 4
+                        + 2
+                    ) / (2.0 * head_dim)
+                    k4v4_bpt = ((head_dim * 4 + 31) // 32 * 4 + 4) / head_dim
+                    tail = (
+                        actual_kv_cache_layers
+                        if actual_kv_cache_layers <= 1
+                        else min(
+                            AFFINE4_HYBRID_TAIL_LAYERS,
+                            max(1, actual_kv_cache_layers // 2),
+                        )
+                    )
+                    early = actual_kv_cache_layers - tail
+                    tq_dtype_size = (
+                        early * k4v2_bpt + tail * k4v4_bpt
+                    ) / actual_kv_cache_layers
                 elif affine_prefill:
                     tq_dtype_size = (
                         (head_dim * int(self._turboquant_kv_bits) + 31) // 32 * 4 + 4
@@ -18378,10 +18421,16 @@ class Scheduler:
             "affine8": "Affine8KVCache",
             "affine4_v2": "Affine4V2KVCache",
         }.get(scheme, "TurboQuantKVCache")
-        for idx in kv_indices:
+        for ord_idx, idx in enumerate(kv_indices):
             if idx != last_kv_idx and idx < len(layer_cache_types):
                 if _is_qsa_kv_cache(cache_list[idx]):
                     layer_cache_types[idx] = "QSAQuantizedKVCache"
+                elif scheme == "affine4_hybrid":
+                    from .affine4 import hybrid_affine_cache_class
+
+                    layer_cache_types[idx] = hybrid_affine_cache_class(
+                        ord_idx, len(kv_indices)
+                    ).__name__
                 else:
                     layer_cache_types[idx] = packed_type
 

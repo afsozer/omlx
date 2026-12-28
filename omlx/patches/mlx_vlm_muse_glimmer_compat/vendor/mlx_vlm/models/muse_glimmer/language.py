@@ -23,14 +23,24 @@ from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
 from omlx.affine4 import Affine4KVCache
+from omlx.patches import qwen35_packed_linear
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
-from omlx.patches.qwen35_verify_qmm import project
+from omlx.patches.qwen35_verify_qmm import project as _verify_project
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
 from .config import TextConfig
+
+
+def project(x: mx.array, *linears):
+    """Run sibling projections in one packed dispatch when backed by a shared store."""
+    if len(linears) >= 2:
+        packed_out = qwen35_packed_linear.project(linears, x)
+        if packed_out is not None:
+            return packed_out
+    return _verify_project(x, *linears)
 
 # mlx: the split SDPA kernel takes at most 8 query rows and no mask or window.
 _SPLIT_ROWS = 8
@@ -500,6 +510,7 @@ class LanguageModel(nn.Module):
     _omlx_mtp_max_verify_rows = _MAX_VERIFY_ROWS
     _omlx_mtp_wide_copy_rows = _MAX_VERIFY_ROWS
     prefills_last_token = True
+    supports_skip_lm_head = True
 
     def __init__(self, args: TextConfig):
         super().__init__()
@@ -517,11 +528,17 @@ class LanguageModel(nn.Module):
         cache=None,
         inputs_embeds: Optional[mx.array] = None,
         logits_to_keep: int = 0,
+        skip_lm_head: bool = False,
+        skip_logits: bool = False,
         **kwargs,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
+        if not logits_to_keep and "num_logits_to_keep" in kwargs:
+            logits_to_keep = int(kwargs["num_logits_to_keep"] or 0)
         hidden_states = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        if skip_lm_head or skip_logits:
+            return LanguageModelOutput(logits=hidden_states[:, -1:, :1])
         hidden_states = hidden_states[:, -logits_to_keep:]
         logits = self.lm_head(hidden_states) * self.output_multiplier
         softcap = self.final_logit_softcapping

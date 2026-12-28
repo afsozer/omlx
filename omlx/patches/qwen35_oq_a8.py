@@ -257,6 +257,17 @@ def _prepared_weights(linear: Any):
     """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
     if not isinstance(linear, PackedLinear) and linear.bits == 8:
         return (linear.weight, linear.scales, linear.biases)
+    if isinstance(linear, PackedLinear) and getattr(linear, "quad_affine", False):
+        # 4x deduplicated quad_affine (gs=256) scales/biases stay at 1/4 size in
+        # permanent RAM; materialize the temporary 4-wide expansion on the fly
+        # for precompiled oq_a8_qmm_t(..., packed=True) without caching it.
+        sc = linear.packed_scales
+        bi = linear.packed_biases
+        return (
+            linear.packed_weight.view(mx.uint32).reshape(linear.output_dims, -1),
+            mx.contiguous(mx.broadcast_to(sc[:, None], (sc.size, 4)).reshape(-1)),
+            mx.contiguous(mx.broadcast_to(bi[:, None], (bi.size, 4)).reshape(-1)),
+        )
     cached = getattr(linear, _PREPARED_ATTR, None)
     if cached is not None:
         return cached

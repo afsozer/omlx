@@ -172,6 +172,12 @@ class DraftTree(bg.SparseDraftQ):
         # Invariant: the cycle sees the kept path as a chain whose last draft fails.
         state.drafts = mx.array(picks, dtype=mx.uint32)
         state.draft_untimed = True
+        is_greedy = bool(bg._is_greedy(gen_batch))
+        result_kwargs = (
+            {"greedy_result": [len(slots) - 1, *picks, picks[-1], *picks]}
+            if is_greedy
+            else {"stochastic_result": [len(slots) - 1, *picks, *picks, 0]}
+        )
         accepted, finish = bg._run_verify_cycle_chain(
             gen_batch,
             state,
@@ -185,11 +191,25 @@ class DraftTree(bg.SparseDraftQ):
             verify_ms=verify_ms,
             defer_commit=True,
             draft_jobs=jobs,
-            stochastic_result=[len(slots) - 1, *picks, *picks, 0],
+            **result_kwargs,
         )
         path = KeptPath(slots[: accepted + 1])
         for layer in cache:
             layer.commit_rows([accepted + 1], path)
+        if drafter is not None and getattr(drafter, "fast_weight", None) is not None:
+            last_slot = int(slots[-1])
+            rej_tok = int(self.children[last_slot, 0].item())
+            if rej_tok >= 0:
+                pred_tok = int(self.tokens[last_slot].item())
+                target_tok = int(picks[-1])
+                pos = int(self.depths[last_slot].item())
+                drafter.observe_rejection(
+                    state.uid,
+                    position=pos,
+                    target_token=target_tok,
+                    rejected_token=rej_tok,
+                    predecessor_token=pred_tok,
+                )
         finish()
         settle_drafts(drafter, jobs, [len(slots)], predrafted, logits.shape[-1])
 
@@ -207,12 +227,16 @@ class TreeStep:
 
     def settle(self, logits: mx.array, sampler) -> None:
         tree, layout = self.tree, self.layout
-        support, logp = bg._sparse_support(
-            logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
-        )
-        picks = settle_rows(
-            support[0], logp[0], tree.children, tree.candidates, tree.laws
-        )
+        temp = float(getattr(sampler, "temp", 0.0) or 0.0) if sampler is not None else 0.0
+        if sampler is None or temp <= 0.0:
+            picks = mx.argmax(logits[0], axis=-1).astype(mx.int32)
+        else:
+            support, logp = bg._sparse_support(
+                logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
+            )
+            picks = settle_rows(
+                support[0], logp[0], tree.children, tree.candidates, tree.laws
+            )
         agrees = tree.tokens == picks[mx.maximum(layout.parents, 0)]
         agrees |= layout.parents < 0
         kept = mx.all(agrees | ~layout.on_path, axis=1)

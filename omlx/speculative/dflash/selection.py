@@ -127,7 +127,16 @@ def fused_select_eligible(selector, hidden) -> bool:
 
 
 def _selector_inputs(
-    selector, hidden, logits, anchors, samplers, post_softcap, valid_vocab_size, rows
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    post_softcap,
+    valid_vocab_size,
+    rows,
+    fast_weight_adapter=None,
+    fast_weight_keys=None,
 ) -> list[mx.array]:
     search_logits = (
         logits[..., :valid_vocab_size]
@@ -139,6 +148,8 @@ def _selector_inputs(
     if rows is not None:
         candidates = mx.take(rows.ids, candidates)
     projected = selector.hidden_projection(hidden)
+    if fast_weight_adapter is not None and fast_weight_keys:
+        projected = fast_weight_adapter.apply(fast_weight_keys, hidden, projected)
     cap = float(post_softcap or 0.0)
     params = mx.array(
         [
@@ -178,6 +189,8 @@ def select_fused(
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
     rows=None,
+    fast_weight_adapter=None,
+    fast_weight_keys=None,
 ) -> list[tuple]:
     """``select_sampled`` in one launch with sparse q over the candidates.
 
@@ -195,6 +208,8 @@ def select_fused(
         post_softcap,
         valid_vocab_size,
         rows,
+        fast_weight_adapter=fast_weight_adapter,
+        fast_weight_keys=fast_weight_keys,
     )
     candidates = inputs[0]
     tokens, logq, conf = select_kernel()(
@@ -232,6 +247,8 @@ def grow_tree(
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
     rows=None,
+    fast_weight_adapter=None,
+    fast_weight_keys=None,
 ) -> list[tuple]:
     """``select_fused`` with a tree of drafts, for one request."""
     inputs = _selector_inputs(
@@ -243,6 +260,8 @@ def grow_tree(
         post_softcap,
         valid_vocab_size,
         rows,
+        fast_weight_adapter=fast_weight_adapter,
+        fast_weight_keys=fast_weight_keys,
     )
     nodes, width = logits.shape[1] + 1, selector.top_k
     grown = tree_kernel()(
@@ -295,6 +314,8 @@ def select_sampled(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    fast_weight_adapter=None,
+    fast_weight_keys=None,
 ) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
@@ -310,6 +331,8 @@ def select_sampled(
     candidates = top_k_indices(search_logits, selector.top_k)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
+    if fast_weight_adapter is not None and fast_weight_keys:
+        projected = fast_weight_adapter.apply(fast_weight_keys, hidden, projected)
     predecessor = anchors.reshape(-1)
     tokens = [[] for _ in range(batch)]
     densities = [[] for _ in range(batch)]

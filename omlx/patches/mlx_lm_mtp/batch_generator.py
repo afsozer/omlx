@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import logging
 import math
+import os
 import time
 import weakref
 from collections import deque
@@ -4100,12 +4101,17 @@ def _packs_rows(gen_batch) -> bool:
 def _grows_tree(gen_batch, state: _MtpState) -> bool:
     host = getattr(gen_batch.model, "_language_model", gen_batch.model)
     takes_trees = getattr(host, "takes_trees", None)
+    greedy_tree = (
+        os.environ.get("OMLX_DFLASH_GREEDY_TREE", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+        and _is_greedy(gen_batch)
+    )
     return (
         takes_trees is not None
         and getattr(gen_batch, "group_size", len(gen_batch.uids)) == 1
         and state.depth_sizer is not None
         and state.depth_sizer.trusts_drafts
-        and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
+        and (bool(_sparse_top_k(_resolve_sampler(gen_batch))) or greedy_tree)
         and _proc_list(gen_batch) is None
         and _cluster_mtp(gen_batch.model) is None
         and takes_trees(gen_batch.prompt_cache)
@@ -5958,6 +5964,35 @@ def _run_verify_cycle_chain(
             prev_buf = gen_batch._token_context[0].tokens
         state.copy_drafts = False
         state.anchor_ext_len = 0
+        # Optional Moonshot A hooks (default OFF: single None checks).
+        if drafter is not None:
+            atem_pos = getattr(state, "_atem_jump_pos", None)
+            if atem_pos is not None:
+                if m == 0 and drafter.atem_jumper is not None:
+                    req_id = getattr(drafter, "_uid_requests", {}).get(
+                        state.uid, state.uid
+                    )
+                    drafter.note_atem_miss(req_id, atem_pos)
+                state._atem_jump_pos = None
+            if (
+                drafter.fast_weight is not None
+                and draft_jobs is None
+                and m < k
+                and not copy_cycle
+                and m < len(draft_ids)
+            ):
+                if m > 0:
+                    pred_tok = int(draft_ids[m - 1])
+                else:
+                    nm = getattr(state, "next_main", None)
+                    pred_tok = int(nm.reshape(-1)[0].item()) if nm is not None else None
+                drafter.observe_rejection(
+                    state.uid,
+                    position=m,
+                    target_token=int(emit_last_id),
+                    rejected_token=int(draft_ids[m]),
+                    predecessor_token=pred_tok,
+                )
         # A block drafter's row may verify a copy of a repeated stretch of the
         # context instead of its block; only a copy that fills the block does.
         copied = []
@@ -5969,7 +6004,42 @@ def _run_verify_cycle_chain(
             copied = _context_copy_drafts(
                 gen_batch, state, committed_ids, block=drafter.depth
             )
-        if drafter is not None and predrafted and m == m_gpu:
+        rows_hidden = [c[:, : m + 1] for c in captured] if drafter is not None else None
+        # Check ATEM skeleton jump BEFORE adopting predraft so tool calls are
+        # not shadowed when can_predraft=True. Lossless at both temp=0 and
+        # temp>0 (one-hot q via _copy_draft_q under Leviathan verification).
+        jump_ids = None
+        if (
+            drafter is not None
+            and (draft_jobs is None or not draft_jobs)
+            and not copied
+            and drafter.atem_jumper is not None
+        ):
+            emitted_hist = getattr(gen_batch, "tokens", None)
+            prefix_hist = (
+                list(emitted_hist[0][-48:]) if emitted_hist and emitted_hist[0] else []
+            )
+            recent_ids = prefix_hist + list(committed_ids)
+            abs_pos = (
+                (len(emitted_hist[0]) if emitted_hist and emitted_hist[0] else 0)
+                + len(committed_ids)
+            )
+            req_id = getattr(drafter, "_uid_requests", {}).get(state.uid, state.uid)
+            jump_ids = drafter.maybe_atem_jump(
+                recent_ids, request_id=req_id, position=abs_pos
+            )
+        if drafter is not None and jump_ids:
+            if predrafted:
+                drafter.discard_predraft()
+            drafter.extend_context(state, rows_hidden)
+            state.drafts = mx.array(jump_ids, dtype=mx.uint32)
+            state.draft_lps = []
+            state.draft_accept_lps = (
+                [] if is_greedy else _copy_draft_q(jump_ids, combined_lp.shape[-1])
+            )
+            state.block_drafts = state.drafts
+            state._atem_jump_pos = abs_pos
+        elif drafter is not None and predrafted and m == m_gpu:
             drafter.adopt_predraft(state, m + 1)
             if not copied and sync is None and getattr(drafter, "context_copy", False):
                 _maybe_anchor_extend_drafts(
@@ -5978,7 +6048,6 @@ def _run_verify_cycle_chain(
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
-            rows_hidden = [c[:, : m + 1] for c in captured]
             job = (gen_batch, state, rows_hidden, committed, prev_buf)
             if copied:
                 drafter.extend_context(state, rows_hidden)
@@ -5986,7 +6055,11 @@ def _run_verify_cycle_chain(
                 drafter.draft([job])
                 if sync is None and getattr(drafter, "context_copy", False):
                     _maybe_anchor_extend_drafts(
-                        gen_batch, state, committed_ids, is_greedy, combined_lp.shape[-1]
+                        gen_batch,
+                        state,
+                        committed_ids,
+                        is_greedy,
+                        combined_lp.shape[-1],
                     )
             else:
                 draft_jobs.append(job)

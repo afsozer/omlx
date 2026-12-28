@@ -89,8 +89,9 @@ _SMALL_SOURCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const device uchar* wtile = (const device uchar*)w + ulong(tile) * GROUPS * TILE_N * 32;
-    const device bfloat* stile = (const device bfloat*)sc + ulong(tile) * GROUPS * TILE_N;
-    const device bfloat* btile = (const device bfloat*)bi + ulong(tile) * GROUPS * TILE_N;
+    constexpr int AFFINE_GROUPS = QUAD ? (GROUPS / 4) : GROUPS;
+    const device bfloat* stile = (const device bfloat*)sc + ulong(tile) * AFFINE_GROUPS * TILE_N;
+    const device bfloat* btile = (const device bfloat*)bi + ulong(tile) * AFFINE_GROUPS * TILE_N;
     auto a = tensor((device bfloat*)x, dextents<int, 2>{K, M}, array<int, 2>{1, K});
     constexpr auto desc = matmul2d_descriptor(8, TILE_N, 64, false, true, false);
     matmul2d<desc, execution_simdgroups<SG>> op;
@@ -111,9 +112,19 @@ _SMALL_SOURCE = """
     for (uint gi = 0; gi < GPP; gi += 4) {
         const uint g = g0 + gi;
         // Issue the affine loads before the matmuls so they overlap.
-        const ulong at = (ulong(g / 4) * TILE_N + my_col) * 4;
-        const vec<bfloat, 16> sv = *(const device vec<bfloat, 16>*)(stile + at);
-        const vec<bfloat, 16> bv = *(const device vec<bfloat, 16>*)(btile + at);
+        vec<bfloat, 16> sv;
+        vec<bfloat, 16> bv;
+        vec<bfloat, 4> sq;
+        vec<bfloat, 4> bq;
+        if (QUAD) {
+            const ulong at = ulong(g / 4) * TILE_N + my_col;
+            sq = *(const device vec<bfloat, 4>*)(stile + at);
+            bq = *(const device vec<bfloat, 4>*)(btile + at);
+        } else {
+            const ulong at = (ulong(g / 4) * TILE_N + my_col) * 4;
+            sv = *(const device vec<bfloat, 16>*)(stile + at);
+            bv = *(const device vec<bfloat, 16>*)(btile + at);
+        }
         decltype(acc) p0, p1, p2, p3;
         auto run = [&](int j, thread decltype(acc)& part_acc) {
             auto as = a.template slice<64, 8>((g + j) * 64, 0);
@@ -132,11 +143,22 @@ _SMALL_SOURCE = """
         const float x1 = sums[(gl + 1) * 8 + my_row];
         const float x2 = sums[(gl + 2) * 8 + my_row];
         const float x3 = sums[(gl + 3) * 8 + my_row];
-        for (ushort i = 0; i < 4; ++i) {
-            acc[i] += p0[i] * float(sv[i * 4 + 0]) + x0 * float(bv[i * 4 + 0]);
-            acc[i] += p1[i] * float(sv[i * 4 + 1]) + x1 * float(bv[i * 4 + 1]);
-            acc[i] += p2[i] * float(sv[i * 4 + 2]) + x2 * float(bv[i * 4 + 2]);
-            acc[i] += p3[i] * float(sv[i * 4 + 3]) + x3 * float(bv[i * 4 + 3]);
+        if (QUAD) {
+            for (ushort i = 0; i < 4; ++i) {
+                const float si = float(sq[i]);
+                const float bi_v = float(bq[i]);
+                acc[i] += p0[i] * si + x0 * bi_v;
+                acc[i] += p1[i] * si + x1 * bi_v;
+                acc[i] += p2[i] * si + x2 * bi_v;
+                acc[i] += p3[i] * si + x3 * bi_v;
+            }
+        } else {
+            for (ushort i = 0; i < 4; ++i) {
+                acc[i] += p0[i] * float(sv[i * 4 + 0]) + x0 * float(bv[i * 4 + 0]);
+                acc[i] += p1[i] * float(sv[i * 4 + 1]) + x1 * float(bv[i * 4 + 1]);
+                acc[i] += p2[i] * float(sv[i * 4 + 2]) + x2 * float(bv[i * 4 + 2]);
+                acc[i] += p3[i] * float(sv[i * 4 + 3]) + x3 * float(bv[i * 4 + 3]);
+            }
         }
     }
     *(threadgroup float4*)(partials + (part * 8 + my_row) * TILE_N + my_col) =
@@ -166,18 +188,27 @@ _MATVEC_SOURCE = """
     const uint split = threadgroup_position_in_grid.y;
     const uint col = thread_position_in_threadgroup.x;
     const uint g0 = split * GPS;
+    constexpr int AFFINE_GROUPS = QUAD ? (GROUPS / 4) : GROUPS;
     const device uchar* wt = (const device uchar*)w + ulong(tile) * GROUPS * TILE_N * 32;
-    const device bfloat* st = (const device bfloat*)sc + ulong(tile) * GROUPS * TILE_N;
-    const device bfloat* bt = (const device bfloat*)bi + ulong(tile) * GROUPS * TILE_N;
+    const device bfloat* st = (const device bfloat*)sc + ulong(tile) * AFFINE_GROUPS * TILE_N;
+    const device bfloat* bt = (const device bfloat*)bi + ulong(tile) * AFFINE_GROUPS * TILE_N;
     float acc[M];
     for (int r = 0; r < M; ++r) {
         acc[r] = 0.0f;
     }
     for (uint gq = 0; gq < GPS; gq += 4) {
         const uint g = g0 + gq;
-        const ulong at = (ulong(g / 4) * TILE_N + col) * 4;
-        const vec<bfloat, 4> s4 = *(const device vec<bfloat, 4>*)(st + at);
-        const vec<bfloat, 4> b4 = *(const device vec<bfloat, 4>*)(bt + at);
+        vec<bfloat, 4> s4;
+        vec<bfloat, 4> b4;
+        if (QUAD) {
+            const ulong at = ulong(g / 4) * TILE_N + col;
+            s4 = vec<bfloat, 4>(st[at]);
+            b4 = vec<bfloat, 4>(bt[at]);
+        } else {
+            const ulong at = (ulong(g / 4) * TILE_N + col) * 4;
+            s4 = *(const device vec<bfloat, 4>*)(st + at);
+            b4 = *(const device vec<bfloat, 4>*)(bt + at);
+        }
         for (int j = 0; j < 4; ++j) {
             const device uint4* wp = (const device uint4*)(wt + (ulong(g + j) * TILE_N + col) * 32);
             const uint4 w0 = wp[0];
@@ -244,9 +275,10 @@ _GEMM_SOURCE = """
     const int y_col = threadgroup_position_in_grid.x * BN;
     const int ptile = y_col / TILE_N;
     const int pcol0 = y_col % TILE_N;
+    constexpr int AFFINE_GROUPS = QUAD ? (GROUPS / 4) : GROUPS;
     const device uchar* wtile = (const device uchar*)w + ulong(ptile) * GROUPS * TILE_N * 32;
-    const device bfloat* stile = sc + ulong(ptile) * GROUPS * TILE_N;
-    const device bfloat* btile = bi + ulong(ptile) * GROUPS * TILE_N;
+    const device bfloat* stile = sc + ulong(ptile) * AFFINE_GROUPS * TILE_N;
+    const device bfloat* btile = bi + ulong(ptile) * AFFINE_GROUPS * TILE_N;
 
     const short tm = SM * (simd_gid / WN);
     const short tn = SN * (simd_gid % WN);
@@ -264,7 +296,9 @@ _GEMM_SOURCE = """
             const int row = c >> 1;
             const int chunk = c & 1;
             const int col = pcol0 + row;
-            const ulong at = (ulong(g >> 2) * TILE_N + col) * 4 + (g & 3);
+            const ulong at = QUAD
+                ? (ulong(g >> 2) * TILE_N + col)
+                : ((ulong(g >> 2) * TILE_N + col) * 4 + (g & 3));
             const float s = float(stile[at]);
             const float b = float(btile[at]);
             threadgroup bfloat* dst = Ws + row * BKP + chunk * 32;
@@ -401,19 +435,21 @@ def _takes_skinny(M: int) -> bool:
     return M >= _VERIFY_SKINNY_MIN_ROWS and _verify_armed()
 
 
-def _skinny(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
+def _skinny(x2: mx.array, w, sc, bi, K: int, N: int, quad: bool = False) -> mx.array:
     return nax_skinny_qmm.skinny_qmm(
-        x2, w, sc, bi, K, N, bits=4, packed=True, tile_n=TILE_N
+        x2, w, sc, bi, K, N, bits=4, packed=True, quad=quad, tile_n=TILE_N
     )
 
 
-def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
+def packed_matmul(
+    x2: mx.array, w, sc, bi, K: int, N: int, *, quad: bool = False
+) -> mx.array:
     """``x2`` (M, K) bf16 times a packed (N, K) weight -> (M, N) bf16."""
     kernels = _kernels()
     M = int(x2.shape[0])
     x2 = mx.contiguous(x2)
     if _takes_skinny(M):
-        return _skinny(x2, w, sc, bi, K, N)
+        return _skinny(x2, w, sc, bi, K, N, quad)
     if M > _SMALL_ROWS:
         bm, bn, wm, wn = _gemm_tile(M)
         (y,) = kernels["gemm"](
@@ -422,6 +458,7 @@ def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
                 ("K", K),
                 ("N", N),
                 ("TILE_N", TILE_N),
+                ("QUAD", int(quad)),
                 ("BM", bm),
                 ("BN", bn),
                 ("WM", wm),
@@ -434,7 +471,7 @@ def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
         )
         return y
     if M == 1:
-        return _matvec(x2, w, sc, bi, K, N)
+        return _matvec(x2, w, sc, bi, K, N, quad=quad)
     ksplit, parts = _small_geometry(K, N)
     sg = TILE_N // 16
     (y,) = kernels["small"](
@@ -443,6 +480,7 @@ def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
             ("K", K),
             ("N", N),
             ("TILE_N", TILE_N),
+            ("QUAD", int(quad)),
             ("SG", sg),
             ("PARTS", parts),
             ("KSPLIT", ksplit),
@@ -455,7 +493,9 @@ def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
     return _reduce(y, ksplit, M, N)
 
 
-def _matvec(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
+def _matvec(
+    x2: mx.array, w, sc, bi, K: int, N: int, *, quad: bool = False
+) -> mx.array:
     """SIMD matvec for one row."""
     M = int(x2.shape[0])
     ksplit = _ksplit(N // TILE_N, K // 256)
@@ -466,6 +506,7 @@ def _matvec(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
             ("N", N),
             ("M", M),
             ("TILE_N", TILE_N),
+            ("QUAD", int(quad)),
             ("KSPLIT", ksplit),
         ],
         grid=(N, ksplit, 1),
@@ -495,7 +536,7 @@ def _reduce(y: mx.array, ksplit: int, M: int, N: int) -> mx.array:
 class _PackedStore:
     """Packed buffers shared by projections that read the same input."""
 
-    __slots__ = ("K", "N", "w", "sc", "bi")
+    __slots__ = ("K", "N", "quad", "w", "sc", "bi")
 
 
 class PackedLinear(nn.Module):
@@ -503,6 +544,9 @@ class PackedLinear(nn.Module):
 
     ``packed_*`` are views into a store shared with sibling projections;
     ``_tile0`` is the first tile of this projection inside the store.
+    When ``quad_affine`` is True, every 4 consecutive group-64 scales and
+    biases were bit-identical at load time and are deduplicated 4x into
+    effective group-256 metadata.
     """
 
     def __init__(self, store: _PackedStore, tile0: int, output_dims: int):
@@ -511,19 +555,21 @@ class PackedLinear(nn.Module):
         self.output_dims = output_dims
         self.bits = 4
         self.group_size = 64
+        self.quad_affine = bool(getattr(store, "quad", False))
         self._store = store
         self._tile0 = tile0
         groups = store.K // 64
         tiles = output_dims // TILE_N
         codes = groups * TILE_N * 32
-        affine = groups * TILE_N
+        affine = (groups // 4 if self.quad_affine else groups) * TILE_N
         self.packed_weight = store.w[tile0 * codes : (tile0 + tiles) * codes]
         self.packed_scales = store.sc[tile0 * affine : (tile0 + tiles) * affine]
         self.packed_biases = store.bi[tile0 * affine : (tile0 + tiles) * affine]
         self.freeze()
 
     def _extra_repr(self) -> str:
-        return f"input_dims={self.input_dims}, output_dims={self.output_dims}, packed"
+        tag = "packed, quad_gs256" if self.quad_affine else "packed"
+        return f"input_dims={self.input_dims}, output_dims={self.output_dims}, {tag}"
 
     def __call__(self, x: mx.array) -> mx.array:
         dtype = x.dtype
@@ -535,6 +581,7 @@ class PackedLinear(nn.Module):
             self.packed_biases,
             self.input_dims,
             self.output_dims,
+            quad=self.quad_affine,
         )
         return y.reshape(*x.shape[:-1], self.output_dims).astype(dtype)
 
@@ -555,8 +602,12 @@ class PackedLinear(nn.Module):
             tile * (groups // 4) + mx.arange(groups // 4, dtype=mx.uint32)
         ) * TILE_N
         quads = (quads + col).reshape(-1)
-        scales = mx.take(self.packed_scales.reshape(-1, 4), quads, axis=0)
-        biases = mx.take(self.packed_biases.reshape(-1, 4), quads, axis=0)
+        if self.quad_affine:
+            scales = mx.repeat(mx.take(self.packed_scales, quads, axis=0)[:, None], 4, axis=1)
+            biases = mx.repeat(mx.take(self.packed_biases, quads, axis=0)[:, None], 4, axis=1)
+        else:
+            scales = mx.take(self.packed_scales.reshape(-1, 4), quads, axis=0)
+            biases = mx.take(self.packed_biases.reshape(-1, 4), quads, axis=0)
         return (
             weight.reshape(n, groups * 8),
             scales.reshape(n, groups),
@@ -580,8 +631,9 @@ def project(linears, x: mx.array):
     first = linears[0]._tile0
     n = (tile - first) * TILE_N
     groups = store.K // 64
+    quad = bool(getattr(store, "quad", False))
     codes = groups * TILE_N * 32
-    affine = groups * TILE_N
+    affine = (groups // 4 if quad else groups) * TILE_N
     if first == 0 and n == store.N:
         w, sc, bi = store.w, store.sc, store.bi
     else:
@@ -589,7 +641,7 @@ def project(linears, x: mx.array):
         sc = store.sc[first * affine : tile * affine]
         bi = store.bi[first * affine : tile * affine]
     x2 = x.reshape(-1, store.K).astype(mx.bfloat16)
-    y = packed_matmul(x2, w, sc, bi, store.K, n)
+    y = packed_matmul(x2, w, sc, bi, store.K, n, quad=quad)
     y = y.reshape(*x.shape[:-1], n).astype(x.dtype)
     outputs = []
     offset = 0
@@ -613,24 +665,51 @@ def eligible(linear: Any) -> bool:
     )
 
 
-def _pack(linears) -> list[PackedLinear]:
+def is_quad_affine(linear: Any) -> bool:
+    """Whether every 4 consecutive group-64 scales and biases are bit-identical."""
+    if not eligible(linear):
+        return False
+    groups = int(linear.scales.shape[1])
+    if groups % 4 != 0:
+        return False
+    su = linear.scales.view(mx.uint16).reshape(-1, 4)
+    bu = linear.biases.view(mx.uint16).reshape(-1, 4)
+    ok = mx.all(su[:, :1] == su[:, 1:]) & mx.all(bu[:, :1] == bu[:, 1:])
+    return bool(ok.item())
+
+
+def _pack(linears, *, quad: bool | None = None) -> list[PackedLinear]:
     """Pack same-input linears into one store; return their replacements."""
+    if quad is None:
+        quad = all(is_quad_affine(lin) for lin in linears)
     K = int(linears[0].weight.shape[1]) * 8
     groups = K // 64
     weight = mx.concatenate([lin.weight for lin in linears])
-    scales = mx.concatenate([lin.scales for lin in linears])
-    biases = mx.concatenate([lin.biases for lin in linears])
+    scales = (
+        mx.concatenate([lin.scales[:, ::4] for lin in linears])
+        if quad
+        else mx.concatenate([lin.scales for lin in linears])
+    )
+    biases = (
+        mx.concatenate([lin.biases[:, ::4] for lin in linears])
+        if quad
+        else mx.concatenate([lin.biases for lin in linears])
+    )
     n = int(weight.shape[0])
     tiles = n // TILE_N
     codes = weight.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
 
     def affine(a):
-        a = a.reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
+        if quad:
+            a = a.reshape(tiles, TILE_N, groups // 4).transpose(0, 2, 1)
+        else:
+            a = a.reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
         return mx.contiguous(a).reshape(-1)
 
     store = _PackedStore()
     store.K = K
     store.N = n
+    store.quad = bool(quad)
     store.w = mx.contiguous(codes.transpose(0, 2, 1, 3)).reshape(-1)
     store.sc = affine(scales)
     store.bi = affine(biases)
@@ -649,7 +728,7 @@ def _pack(linears) -> list[PackedLinear]:
 _LAYER_GROUPS = (
     ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
     ("linear_attn", ("out_proj",)),
-    ("self_attn", ("q_proj", "k_proj", "v_proj")),
+    ("self_attn", ("q_proj", "k_proj", "v_proj", "gate_proj")),
     ("self_attn", ("o_proj",)),
     ("mlp", ("gate_proj", "up_proj")),
     ("mlp", ("down_proj",)),
@@ -657,17 +736,25 @@ _LAYER_GROUPS = (
 
 
 def _runs(parent, names):
-    """Maximal runs of adjacent eligible projections."""
+    """Maximal runs of adjacent eligible projections with matching K and quad layout."""
     run = []
+    run_sig = None
     for name in names:
-        if eligible(getattr(parent, name, None)):
+        lin = getattr(parent, name, None)
+        if eligible(lin):
+            sig = (int(lin.weight.shape[1]), is_quad_affine(lin))
+            if run and sig != run_sig:
+                yield run, run_sig[1]
+                run = []
             run.append(name)
+            run_sig = sig
             continue
         if run:
-            yield run
+            yield run, run_sig[1]
         run = []
+        run_sig = None
     if run:
-        yield run
+        yield run, run_sig[1]
 
 
 def _pack_layer(layer: Any) -> int:
@@ -676,12 +763,31 @@ def _pack_layer(layer: Any) -> int:
         parent = getattr(layer, attr, None)
         if parent is None:
             continue
-        for run in _runs(parent, names):
-            packed = _pack([getattr(parent, name) for name in run])
+        for run, quad in _runs(parent, names):
+            packed = _pack([getattr(parent, name) for name in run], quad=quad)
             for name, module in zip(run, packed):
                 setattr(parent, name, module)
             count += len(run)
     return count
+
+
+def _patch_verify_project() -> None:
+    """Route multi-projection PackedLinear tuples through ``project`` in one launch."""
+    from . import qwen35_verify_qmm
+
+    if getattr(qwen35_verify_qmm.project, "_omlx_packed_linear", False):
+        return
+    orig_project = qwen35_verify_qmm.project
+
+    def _packed_first(x, *linears):
+        if len(linears) >= 2:
+            out = project(linears, x)
+            if out is not None:
+                return list(out)
+        return orig_project(x, *linears)
+
+    _packed_first._omlx_packed_linear = True
+    qwen35_verify_qmm.project = _packed_first
 
 
 def pack_drafter(model: Any) -> int:
@@ -689,10 +795,16 @@ def pack_drafter(model: Any) -> int:
 
     Its forward runs block x rows through every projection, like a verify.
     """
+    _patch_verify_project()
     count = sum(_pack_layer(layer) for layer in getattr(model, "layers", ()))
     fc = getattr(model, "fc", None)
     if eligible(fc):
         model.fc = _pack([fc])[0]
+        count += 1
+    encoder = getattr(model, "encoder", None)
+    enc_fc = getattr(encoder, "fc", None) if encoder is not None else None
+    if eligible(enc_fc):
+        encoder.fc = _pack([enc_fc])[0]
         count += 1
     if count:
         warmup(model)
@@ -700,13 +812,14 @@ def pack_drafter(model: Any) -> int:
 
 
 def pack_model(model: Any) -> int:
-    """Replace eligible 4-bit projections of a dense Qwen3.5 text model.
+    """Replace eligible 4-bit projections of a dense Qwen3.5 or Muse Glimmer model.
 
     Returns the number of replaced layers. Must run on the MLX executor
     thread after the weights are materialized.
     """
     from ..scheduler import _sync_and_clear_cache
 
+    _patch_verify_project()
     language = getattr(model, "language_model", model)
     inner = getattr(language, "model", None)
     layers = getattr(inner, "layers", None)
@@ -724,12 +837,19 @@ def pack_model(model: Any) -> int:
         count += 1
         _sync_and_clear_cache()
     if count:
+        quad_count = sum(
+            1
+            for _, mod in language.named_modules()
+            if isinstance(mod, PackedLinear) and mod.quad_affine
+        )
         start = time.perf_counter()
         warmup(model)
         _sync_and_clear_cache()
         logger.info(
-            "Qwen packed projection kernels compiled in %.1fs",
+            "Packed projection kernels compiled in %.1fs (quad_gs256=%d/%d)",
             time.perf_counter() - start,
+            quad_count,
+            count,
         )
     return count
 
@@ -750,23 +870,29 @@ def warmup(model: Any) -> None:
         if not isinstance(module, PackedLinear):
             continue
         shapes.setdefault(
-            (module.input_dims, module.output_dims),
+            (module.input_dims, module.output_dims, module.quad_affine),
             (module.packed_weight, module.packed_scales, module.packed_biases),
         )
         store = module._store
         if store.N != module.output_dims:
-            shapes.setdefault((store.K, store.N), (store.w, store.sc, store.bi))
-    for (K, N), arrays in shapes.items():
+            shapes.setdefault(
+                (store.K, store.N, bool(getattr(store, "quad", False))),
+                (store.w, store.sc, store.bi),
+            )
+    for (K, N, quad), arrays in shapes.items():
         for rows in _WARM_ROWS:
             x = mx.zeros((rows, K), dtype=mx.bfloat16)
-            mx.eval(packed_matmul(x, *arrays, K, N))
+            mx.eval(packed_matmul(x, *arrays, K, N, quad=quad))
 
 
 def enabled(model: Any) -> bool:
-    """Dense Qwen3.5-family text model on a GPU with the NAX tensor unit."""
+    """Dense Qwen3.5-family or Muse Glimmer text model on a GPU with the NAX tensor unit."""
     language = getattr(model, "language_model", model)
     module = type(language).__module__ or ""
-    if not ("qwen3_5" in module or "qwen35" in module) or "moe" in module:
+    if (
+        not ("qwen3_5" in module or "qwen35" in module or "muse_glimmer" in module)
+        or "moe" in module
+    ):
         return False
     try:
         from omlx.custom_kernels.nax import is_nax_available

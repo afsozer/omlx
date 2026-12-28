@@ -71,17 +71,29 @@ __all__ = [
 ]
 
 
-def quantized_cache_class(scheme: str = "turboquant"):
+def quantized_cache_class(
+    scheme: str = "turboquant",
+    *,
+    kv_ordinal: int = 0,
+    total_kv_layers: int = 1,
+):
     """Resolve the packed cache format without loading native kernels."""
     if scheme == "turboquant":
         return TurboQuantKVCache
-    if scheme in ("affine4", "affine8", "affine4_v2"):
-        from .affine4 import Affine4KVCache, Affine4V2KVCache, Affine8KVCache
+    if scheme in ("affine4", "affine8", "affine4_v2", "affine4_hybrid"):
+        from .affine4 import (
+            Affine4KVCache,
+            Affine4V2KVCache,
+            Affine8KVCache,
+            hybrid_affine_cache_class,
+        )
 
         if scheme == "affine8":
             return Affine8KVCache
         if scheme == "affine4_v2":
             return Affine4V2KVCache
+        if scheme == "affine4_hybrid":
+            return hybrid_affine_cache_class(kv_ordinal, total_kv_layers)
         return Affine4KVCache
     raise ValueError(f"Unknown KV cache quantization scheme: {scheme}")
 

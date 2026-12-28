@@ -540,10 +540,12 @@ def _block_turboquant_bits(
     TurboQuant meta_state is ``(offset, bits, seed, ...)`` — the same tuple
     the restore path reads back at reconstruction. Deriving the signature
     stamp from the block itself keeps it truthful even when the manager's
-    expectation is stale or not yet learned.
+    expectation is stale or not yet learned. Mixed K4V2 (3.0) + K4V4 (4.0)
+    layer sets identify the ``affine4_hybrid`` (3.5-bit) scheme.
     """
     if not layer_cache_types or not layer_meta_states:
         return None
+    seen_bits: set[float] = set()
     for i, cache_type in enumerate(layer_cache_types):
         if cache_type in _PACKED_CACHE_TYPES:
             bits_index = 1
@@ -556,9 +558,15 @@ def _block_turboquant_bits(
         meta_state = layer_meta_states[i]
         if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
             try:
-                return float(meta_state[bits_index])
+                seen_bits.add(float(meta_state[bits_index]))
             except (TypeError, ValueError):
                 return None
+    if not seen_bits:
+        return None
+    if seen_bits == {3.0, 4.0}:
+        return 3.5
+    if len(seen_bits) == 1:
+        return next(iter(seen_bits))
     return None
 
 

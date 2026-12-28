@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 AFFINE4_SCHEME = "affine4"
 AFFINE8_SCHEME = "affine8"
 AFFINE4_V2_SCHEME = "affine4_v2"
+AFFINE4_HYBRID_SCHEME = "affine4_hybrid"
+AFFINE4_HYBRID_TAIL_LAYERS = 4
 
 # Optimal 2-bit Lloyd-Max quantizer for N(0, 1) (after orthonormal RHT).
 # Unit-RMS values rotated by a random Hadamard matrix are closely Gaussian;
@@ -44,6 +46,8 @@ __all__ = [
     "AFFINE4_SCHEME",
     "AFFINE8_SCHEME",
     "AFFINE4_V2_SCHEME",
+    "AFFINE4_HYBRID_SCHEME",
+    "AFFINE4_HYBRID_TAIL_LAYERS",
     "Affine4Codec",
     "Affine8Codec",
     "Gaussian2Codec",
@@ -53,6 +57,7 @@ __all__ = [
     "BatchAffine4KVCache",
     "BatchAffine8KVCache",
     "BatchAffine4V2KVCache",
+    "hybrid_affine_cache_class",
 ]
 
 _BITS = 4
@@ -588,14 +593,37 @@ _MPP_HEADER = r"""
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+template <typename Op, typename Left, typename RightHalf, typename RightQuant, typename Dest>
+METAL_FUNC void run_value_matmul(
+    metal::true_type,
+    thread Op& op,
+    Left p_slice,
+    RightHalf vg_slice,
+    RightQuant,
+    thread Dest& dst) {
+    op.run(p_slice, vg_slice, dst);
+}
+
+template <typename Op, typename Left, typename RightHalf, typename RightQuant, typename Dest>
+METAL_FUNC void run_value_matmul(
+    metal::false_type,
+    thread Op& op,
+    Left p_slice,
+    RightHalf,
+    RightQuant v_slice,
+    thread Dest& dst) {
+    op.run(p_slice, v_slice, dst);
+}
+
 template <int Dim, int Repeats, int QueryLength, int ChunkRows, int Chunks,
           int PaddedRows, int Warps, int NumKvHeads, int Bits, int ValuesPerWord,
-          typename Accumulator, bool HasMask, typename ScalePtr>
+          int ValueBits, int ValValuesPerWord,
+          typename Accumulator, bool HasMask, typename KeyScalePtr, typename ValScalePtr>
 METAL_FUNC void affine_attention_impl(
     device uchar* keys,
-    ScalePtr key_scales,
+    KeyScalePtr key_scales,
     device uchar* values,
-    ScalePtr value_scales,
+    ValScalePtr value_scales,
     device float* partials,
     device float* sums,
     device float* maxs,
@@ -624,12 +652,14 @@ METAL_FUNC void affine_attention_impl(
     threadgroup float* row_l,
     threadgroup float* row_factor,
     threadgroup float* value_scale_max,
-    threadgroup float* query_scales) {
+    threadgroup float* query_scales,
+    threadgroup half* v_stage) {
     // A threadgroup scores ChunkRows consecutive rows of its KV head's
     // (repeat, position) rows; the last chunk may be partly padding.
     constexpr int ActiveRows = ChunkRows;
     constexpr int TotalRows = Repeats * QueryLength;
     constexpr int BK = 64;
+    constexpr int VStepK = (ValueBits == 2 && Dim > 128) ? 32 : BK;
     constexpr int OutDim = Dim / Warps;
     int row_base = (int(group.x) % Chunks) * ChunkRows;
 
@@ -661,27 +691,39 @@ METAL_FUNC void affine_attention_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     using QTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
-    using KVFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
-    using KVStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
-    using KVTensor = tensor<device KVFormat, dextents<int, 2>, tensor_inline>;
+    using KFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
+    using KStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
+    using KTensor = tensor<device KFormat, dextents<int, 2>, tensor_inline>;
+    using VFormat = metal::conditional_t<
+        ValueBits == 2, half,
+        metal::conditional_t<ValueBits == 4, int4b_format, int8_t>>;
+    using VStorage = metal::conditional_t<
+        ValueBits == 2, half,
+        metal::conditional_t<ValueBits == 4, uchar, int8_t>>;
+    using VTensor = tensor<device VFormat, dextents<int, 2>, tensor_inline>;
     using PTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
     QTensor q_tensor(q_tile, dextents<int, 2>{Dim, PaddedRows});
-    auto key_data = reinterpret_cast<device KVStorage*>(keys);
-    auto value_data = reinterpret_cast<device KVStorage*>(values);
-    KVTensor k_tensor(key_data, dextents<int, 2>{Dim, tokens},
+    auto key_data = reinterpret_cast<device KStorage*>(keys);
+    auto value_data = reinterpret_cast<device VStorage*>(values);
+    KTensor k_tensor(key_data, dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, key_token_stride * ValuesPerWord});
-    KVTensor v_tensor(value_data, dextents<int, 2>{Dim, tokens},
-        array<int, 2>{1, value_token_stride * ValuesPerWord});
+    VTensor v_tensor(value_data, dextents<int, 2>{Dim, tokens},
+        array<int, 2>{1, value_token_stride * ValValuesPerWord});
     PTensor p_tensor(probabilities, dextents<int, 2>{BK, PaddedRows});
+    PTensor vg_tensor(v_stage, dextents<int, 2>{Dim, VStepK});
 
     constexpr auto av_desc = matmul2d_descriptor(
-        PaddedRows, OutDim, BK, false, false, false,
+        PaddedRows, OutDim, VStepK, false, false, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<av_desc, execution_simdgroup> av_op;
-    auto v_first = v_tensor.template slice<OutDim, BK>(
+    auto p_first = p_tensor.template slice<VStepK, PaddedRows>(0, 0);
+    auto v_first = v_tensor.template slice<OutDim, VStepK>(
         int(sg) * OutDim, tile_begin * BK);
+    auto vg_first = vg_tensor.template slice<OutDim, VStepK>(int(sg) * OutDim, 0);
+    using VSliceFirst = metal::conditional_t<
+        ValueBits == 2, decltype(vg_first), decltype(v_first)>;
     auto output_tile = av_op.template get_destination_cooperative_tensor<
-        decltype(p_tensor), decltype(v_first), Accumulator>();
+        decltype(p_first), VSliceFirst, Accumulator>();
     for (short i = 0; i < output_tile.get_capacity(); ++i)
         output_tile[i] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -814,10 +856,50 @@ METAL_FUNC void affine_attention_impl(
             if (output_tile.is_valid_element(i))
                 output_tile[i] *= row_factor[coord[1]];
         }
-        auto v_slice = v_tensor.template slice<OutDim, BK>(
-            int(sg) * OutDim, token);
-        av_op.run(p_tensor, v_slice, output_tile);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ValueBits == 2) {
+            constexpr half CB[4] = {
+                half(-1.51041761f), half(-0.45278004f),
+                half(0.45278004f), half(1.51041761f)
+            };
+            const device uint* v_words = reinterpret_cast<const device uint*>(values);
+            constexpr int WordsPerRow = Dim / 16;
+            for (int k_off = 0; k_off < BK; k_off += VStepK) {
+                for (int idx = int(tid); idx < VStepK * WordsPerRow; idx += 32 * Warps) {
+                    int c = idx / WordsPerRow;
+                    int w = idx % WordsPerRow;
+                    int t = token + k_off + c;
+                    uint packed_word = (t < tokens)
+                        ? v_words[t * value_token_stride + w]
+                        : 0u;
+                    threadgroup half* dst = v_stage + c * Dim + w * 16;
+                    #pragma clang loop unroll(full)
+                    for (int q = 0; q < 4; ++q) {
+                        uint nib = packed_word >> (8 * q);
+                        *(reinterpret_cast<threadgroup half4*>(dst + 4 * q)) = half4(
+                            CB[nib & 3u],
+                            CB[(nib >> 2) & 3u],
+                            CB[(nib >> 4) & 3u],
+                            CB[(nib >> 6) & 3u]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto p_step = p_tensor.template slice<VStepK, PaddedRows>(k_off, 0);
+                auto vg_slice = vg_tensor.template slice<OutDim, VStepK>(int(sg) * OutDim, 0);
+                auto v_dummy = v_tensor.template slice<OutDim, VStepK>(int(sg) * OutDim, token);
+                run_value_matmul(
+                    metal::bool_constant<ValueBits == 2>{},
+                    av_op, p_step, vg_slice, v_dummy, output_tile);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            auto v_slice = v_tensor.template slice<OutDim, VStepK>(
+                int(sg) * OutDim, token);
+            auto vg_dummy = vg_tensor.template slice<OutDim, VStepK>(int(sg) * OutDim, 0);
+            run_value_matmul(
+                metal::bool_constant<ValueBits == 2>{},
+                av_op, p_first, vg_dummy, v_slice, output_tile);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (int(tid) < ActiveRows) {
@@ -851,6 +933,7 @@ _MPP_ATTENTION_SOURCE = r"""
     // Per-warp scale maxima, then the tile's key and value scales.
     threadgroup float value_scale_max[8 + 2 * 64];
     threadgroup float query_scales[PaddedRows];
+    threadgroup half v_stage[ValueBits == 2 ? (Dim > 128 ? 32 : 64) * Dim : 1];
 
     int batch = int(group.y);
     int kv_head = int(group.x) / Chunks;
@@ -897,7 +980,8 @@ _MPP_ATTENTION_SOURCE = r"""
         kv_head * int(value_scales_strides[1]);
     affine_attention_impl<
         Dim, Repeats, QueryLength, ChunkRows, Chunks, PaddedRows, Warps,
-        NumKvHeads, Bits, ValuesPerWord, Accumulator, HasMask>(
+        NumKvHeads, Bits, ValuesPerWord, ValueBits, ValValuesPerWord,
+        Accumulator, HasMask>(
         (device uchar*)(keys + key_word_offset),
         key_scales + key_scale_offset,
         (device uchar*)(values + value_word_offset),
@@ -930,7 +1014,8 @@ _MPP_ATTENTION_SOURCE = r"""
         row_l,
         row_factor,
         value_scale_max,
-        query_scales);
+        query_scales,
+        v_stage);
 """
 
 
@@ -1011,23 +1096,33 @@ _MPP_ROWS_SOURCE = r"""
     int value_scale_stride = int(value_scales_strides[2]);
     int mask_stride = int(mask_strides[3]);
 
-    using KVFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
-    using KVStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
-    using KVTensor = tensor<device KVFormat, dextents<int, 2>, tensor_inline>;
+    using KFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
+    using KStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
+    using KTensor = tensor<device KFormat, dextents<int, 2>, tensor_inline>;
+    using VFormat = metal::conditional_t<
+        ValueBits == 2, half,
+        metal::conditional_t<ValueBits == 4, int4b_format, int8_t>>;
+    using VStorage = metal::conditional_t<
+        ValueBits == 2, half,
+        metal::conditional_t<ValueBits == 4, uchar, int8_t>>;
+    using VTensor = tensor<device VFormat, dextents<int, 2>, tensor_inline>;
     using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
-    KVTensor k_tensor(
-        reinterpret_cast<device KVStorage*>((device uchar*)(keys +
+    const device uint* v_words = values +
+        bank * int(values_strides[0]) + kv_head * int(values_strides[1]);
+    int v_word_stride = int(values_strides[2]);
+    KTensor k_tensor(
+        reinterpret_cast<device KStorage*>((device uchar*)(keys +
             bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
-    KVTensor v_tensor(
-        reinterpret_cast<device KVStorage*>((device uchar*)(values +
-            bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+    VTensor v_tensor(
+        reinterpret_cast<device VStorage*>((device uchar*)v_words),
         dextents<int, 2>{Dim, tokens},
-        array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
+        array<int, 2>{1, v_word_stride * ValValuesPerWord});
 
     threadgroup half q_tile[16 * Dim];
     threadgroup half p_tile[16 * BK];
+    threadgroup half v_tile[ValueBits == 2 ? PD * BK : 1];
     threadgroup float query_scales[16];
     if (lane < 16) {
         int row = row_base + int(lane);
@@ -1056,8 +1151,10 @@ _MPP_ROWS_SOURCE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     RowTensor q_tensor(q_tile, dextents<int, 2>{Dim, 16});
     RowTensor p_tensor(p_tile, dextents<int, 2>{BK, 16});
+    RowTensor vg_tensor(v_tile, dextents<int, 2>{PD, BK});
     auto q_slice = q_tensor.template slice<Dim, 16>(0, 0);
     auto p_slice = p_tensor.template slice<BK, 16>(0, 0);
+    auto vg_slice = vg_tensor.template slice<PD, BK>(0, 0);
 
     float gain[2];
     int row_end[2];
@@ -1088,10 +1185,11 @@ _MPP_ROWS_SOURCE = r"""
     matmul2d<pv_desc, execution_simdgroup> pv_op;
     auto k_first = k_tensor.template slice<Dim, BK>(0, tile_begin * BK);
     auto v_first = v_tensor.template slice<PD, BK>(0, tile_begin * BK);
+    using VFirst = metal::conditional_t<ValueBits == 2, decltype(vg_slice), decltype(v_first)>;
     using STile = decltype(qk_op.template get_destination_cooperative_tensor<
         decltype(q_slice), decltype(k_first), float>());
     using OTile = decltype(pv_op.template get_destination_cooperative_tensor<
-        decltype(p_slice), decltype(v_first), float>());
+        decltype(p_slice), VFirst, float>());
     if (LaneLayout) {
         STile s_ct;
         OTile o_ct;
@@ -1201,8 +1299,45 @@ _MPP_ROWS_SOURCE = r"""
                 auto at = o_ct.get_multidimensional_index(e);
                 o_ct[e] = o[d * OCap + e] * factor[at[1] >> 3];
             }
-            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
-            pv_op.run(p_slice, v_slice, o_ct);
+            if (ValueBits == 2) {
+                constexpr half CB[4] = {
+                    half(-1.51041761f), half(-0.45278004f),
+                    half(0.45278004f), half(1.51041761f)
+                };
+                constexpr int WordsPerPD = PD / 16;
+                #pragma clang loop unroll(full)
+                for (int step = 0; step < (BK * WordsPerPD) / 32; ++step) {
+                    int idx = int(lane) + step * 32;
+                    int c = idx / WordsPerPD;
+                    int w = idx % WordsPerPD;
+                    int t = token + c;
+                    uint packed_word = (t < tokens)
+                        ? v_words[t * v_word_stride + d * WordsPerPD + w]
+                        : 0u;
+                    threadgroup half* dst = v_tile + c * PD + w * 16;
+                    #pragma clang loop unroll(full)
+                    for (int q = 0; q < 4; ++q) {
+                        uint nib = packed_word >> (8 * q);
+                        *(reinterpret_cast<threadgroup half4*>(dst + 4 * q)) = half4(
+                            CB[nib & 3u],
+                            CB[(nib >> 2) & 3u],
+                            CB[(nib >> 4) & 3u],
+                            CB[(nib >> 6) & 3u]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto v_dummy = v_tensor.template slice<PD, BK>(PD * d, token);
+                run_value_matmul(
+                    metal::bool_constant<ValueBits == 2>{},
+                    pv_op, p_slice, vg_slice, v_dummy, o_ct);
+                if (d + 1 < Dim / PD)
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
+                run_value_matmul(
+                    metal::bool_constant<ValueBits == 2>{},
+                    pv_op, p_slice, vg_slice, v_slice, o_ct);
+            }
             #pragma clang loop unroll(full)
             for (short e = 0; e < OCap; ++e) o[d * OCap + e] = o_ct[e];
         }
@@ -1243,10 +1378,13 @@ def _mpp_attention_kernel(
     kv_heads: int,
     bits: int = _BITS,
     rows: bool = False,
+    value_bits: int | None = None,
 ):
+    vbits = bits if value_bits is None else value_bits
+    tag = f"affine{bits}" if vbits == bits else f"affine{bits}v{vbits}"
     return mx.fast.metal_kernel(
         name=(
-            f"affine{bits}_{'rows' if rows else 'mpp'}_d{dim}_r{repeats}_"
+            f"{tag}_{'rows' if rows else 'mpp'}_d{dim}_r{repeats}_"
             f"l{query_length}_c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_"
             f"h{kv_heads}"
         ),
@@ -1313,18 +1451,30 @@ def _attention_warps(dim: int) -> int:
 
 
 @cache
-def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
+def _rows_lanes_as_assumed(
+    dim: int, bits: int, value_bits: int | None = None
+) -> bool:
+    vbits = bits if value_bits is None else value_bits
     values_per_word = 32 // bits
+    val_values_per_word = 32 // vbits
     packed = mx.zeros((1, 1, 64, dim // values_per_word), dtype=mx.uint32)
+    val_packed = mx.zeros((1, 1, 64, dim // val_values_per_word), dtype=mx.uint32)
     scales = mx.ones((1, 1, 64))
     columns = 64 if dim % 64 == 0 else 32
     try:
-        owned = _mpp_attention_kernel(dim, 1, 1, 16, 1, 16, 1, 1, bits, True)(
+        probe_kernel = (
+            _mpp_attention_kernel(dim, 1, 1, 16, 1, 16, 1, 1, bits, True)
+            if vbits == bits
+            else _mpp_attention_kernel(
+                dim, 1, 1, 16, 1, 16, 1, 1, bits, True, vbits
+            )
+        )
+        owned = probe_kernel(
             inputs=[
                 mx.zeros((1, 1, 1, dim), dtype=mx.float16),
                 packed,
                 scales,
-                packed,
+                val_packed,
                 scales,
                 mx.zeros((1,), dtype=mx.int32),
                 mx.full((1,), 64, dtype=mx.int32),
@@ -1344,6 +1494,8 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
                 ("NumKvHeads", 1),
                 ("Bits", bits),
                 ("ValuesPerWord", values_per_word),
+                ("ValueBits", vbits),
+                ("ValValuesPerWord", val_values_per_word),
                 ("Accumulator", mx.float32),
                 ("HasMask", False),
                 ("LaneLayout", True),
@@ -1399,8 +1551,13 @@ def _native_attention(
         return None
     if (
         not isinstance(cache.key_codec, (Affine4Codec, Affine8Codec))
-        or not isinstance(cache.value_codec, (Affine4Codec, Affine8Codec))
-        or cache.key_codec.bits != cache.value_codec.bits
+        or not isinstance(
+            cache.value_codec, (Affine4Codec, Affine8Codec, Gaussian2Codec)
+        )
+        or (
+            (cache.key_codec.bits, cache.value_codec.bits) != (4, 2)
+            and cache.key_codec.bits != cache.value_codec.bits
+        )
         or not isinstance(keys_state, TurboQuantMSEState)
         or not isinstance(values_state, TurboQuantMSEState)
         or keys_state.indices.ndim != 4
@@ -1418,16 +1575,19 @@ def _native_attention(
         or (spans is None and keys_state.norms.shape[0] != batch)
         or values_state.norms.shape != keys_state.norms.shape
         or keys_state.indices.shape[:3] != keys_state.norms.shape
-        or values_state.indices.shape != keys_state.indices.shape
+        or values_state.indices.shape[:3] != values_state.norms.shape
         or keys_state.indices.shape[-1]
         != (dim + cache.key_codec.values_per_word - 1)
         // cache.key_codec.values_per_word
+        or values_state.indices.shape[-1]
+        != (dim + cache.value_codec.values_per_word - 1)
+        // cache.value_codec.values_per_word
         or keys_state.indices.dtype != mx.uint32
         or values_state.indices.dtype != mx.uint32
         or keys_state.norms.dtype not in (mx.float16, mx.float32)
-        or values_state.norms.dtype != keys_state.norms.dtype
+        or values_state.norms.dtype not in (mx.float16, mx.float32)
         or dim % 32
-        or dim > 512
+        or dim > (256 if cache.value_codec.bits == 2 else 512)
         or query_heads % kv_heads
         or query_length < 1
         or (sinks is not None and sinks.size != query_heads)
@@ -1478,11 +1638,18 @@ def _native_attention(
     if spans is not None:
         valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
+    same_kv_bits = cache.value_codec.bits == cache.key_codec.bits
     if (
         rows_kernel is None
         and dim <= _ROWS_MAX_DIM
         and is_nax_available()
-        and _rows_lanes_as_assumed(dim, cache.key_codec.bits)
+        and (
+            _rows_lanes_as_assumed(dim, cache.key_codec.bits)
+            if same_kv_bits
+            else _rows_lanes_as_assumed(
+                dim, cache.key_codec.bits, cache.value_codec.bits
+            )
+        )
     ):
         candidate, stock = (
             partial(
@@ -1499,7 +1666,15 @@ def _native_attention(
             )
             for choice in (True, False)
         )
-        shape = (batch, kv_heads, repeats, query_length, dim, cache.key_codec.bits)
+        shape = (
+            batch,
+            kv_heads,
+            repeats,
+            query_length,
+            dim,
+            cache.key_codec.bits,
+            cache.value_codec.bits,
+        )
         if faster_on_this_gpu(
             ("affine_rows", shape, has_mask, tokens.bit_length()), candidate, stock
         ):
@@ -1514,10 +1689,15 @@ def _native_attention(
     )
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
-    # signed-code bound leaves headroom below 65,504.
+    # signed-code bound leaves headroom below 65,504; fractional 2-bit centroids
+    # accumulate in FP32 to avoid mantissa drift across long histories.
     max_code = -cache.value_codec.minimum_code
     accumulator = (
-        mx.float16 if partition_tiles * 64 * max_code <= 49_152 else mx.float32
+        mx.float32
+        if cache.value_codec.bits == 2
+        else mx.float16
+        if partition_tiles * 64 * max_code <= 49_152
+        else mx.float32
     )
     params = mx.array(
         [tokens, blocks, _float_bits(float(scale)), int(causal)], dtype=mx.uint32
@@ -1540,7 +1720,9 @@ def _native_attention(
     signature = (
         *geometry,
         cache.key_codec.bits,
+        cache.value_codec.bits,
         keys_state.norms.dtype,
+        values_state.norms.dtype,
         accumulator,
         has_mask,
         has_sinks,
@@ -1550,8 +1732,17 @@ def _native_attention(
         return None
 
     try:
-        pass1 = _mpp_attention_kernel(
-            *geometry, cache.key_codec.bits, bool(rows_kernel)
+        pass1 = (
+            _mpp_attention_kernel(
+                *geometry, cache.key_codec.bits, bool(rows_kernel)
+            )
+            if same_kv_bits
+            else _mpp_attention_kernel(
+                *geometry,
+                cache.key_codec.bits,
+                bool(rows_kernel),
+                cache.value_codec.bits,
+            )
         )
         # One launch: threadgroup x = kv_head * chunks + chunk, chunk fastest,
         # so the chunks of a KV head stream the same K/V tiles together.
@@ -1580,6 +1771,8 @@ def _native_attention(
                 ("NumKvHeads", kv_heads * chunks),
                 ("Bits", cache.key_codec.bits),
                 ("ValuesPerWord", cache.key_codec.values_per_word),
+                ("ValueBits", cache.value_codec.bits),
+                ("ValValuesPerWord", cache.value_codec.values_per_word),
                 ("Accumulator", accumulator),
                 ("HasMask", has_mask),
                 ("LaneLayout", False),
@@ -2176,7 +2369,13 @@ class Affine4KVCache(TurboQuantKVCache):
             return output
         block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
         mask = layout.spread(layout.seen(spans, keys.shape[2]))[:, None]
-        single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()
+        single = (
+            Affine4V2KVCache()
+            if getattr(self, "value_bits", self.bits) == 2
+            else Affine8KVCache()
+            if self.bits == 8
+            else Affine4KVCache()
+        )
         single.key_codec, single.value_codec = self.key_codec, self.value_codec
         output = single.attention(block, keys, values, scale, mask)
         return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
@@ -2509,3 +2708,19 @@ class BatchAffine4V2KVCache(BatchAffine4KVCache, Affine4V2KVCache):
         self._row_ends = None
         self._phys_end = self.offset
         self.offset = self._phys_end - self.left_padding
+
+
+def hybrid_affine_cache_class(kv_ordinal: int, total_kv_layers: int):
+    """Layer-wise hybrid KV format: K4V2 early/mid layers, K4V4 tail retrieval layers.
+
+    On Muse Glimmer's 13 global NoPE layers, ordinals 0..8 (layers 3..35) use
+    Affine4V2KVCache (K4V2, 200 B/tok) while the final 4 global layers (39, 43,
+    47, 51) use Affine4KVCache (K4V4, 272 B/tok) to preserve exact copy/pointer
+    retrieval at ~2.95 GiB/1M context.
+    """
+    if total_kv_layers <= 1:
+        return Affine4KVCache
+    tail_k4v4 = min(AFFINE4_HYBRID_TAIL_LAYERS, max(1, total_kv_layers // 2))
+    if kv_ordinal >= total_kv_layers - tail_k4v4:
+        return Affine4KVCache
+    return Affine4V2KVCache

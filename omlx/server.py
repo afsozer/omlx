@@ -4939,6 +4939,268 @@ async def _decisions_body(
 # =============================================================================
 
 
+# =============================================================================
+# NoPE KV Cartridges & Surgical Mid-Context GC Endpoints
+# =============================================================================
+
+
+class NoPECartridgeSaveRequest(BaseModel):
+    name: str
+    model: Optional[str] = None
+    text: Optional[str] = None
+    messages: Optional[list[dict]] = None
+    description: str = ""
+    excise: Optional[list[int]] = None
+    min_tail: Optional[int] = None
+    kv_scheme: str = "affine4_hybrid"
+
+
+class NoPECartridgeQueryRequest(BaseModel):
+    cartridges: list[str]
+    model: Optional[str] = None
+    prompt: Optional[str] = None
+    messages: Optional[list[dict]] = None
+    max_tokens: int = 256
+    temperature: float = 0.0
+    excise: Optional[list[int]] = None
+    min_tail: Optional[int] = None
+    raw_prompt: bool = False
+    kv_scheme: str = "affine4_hybrid"
+
+
+_nope_api_lock = asyncio.Lock()
+
+
+@app.post("/v1/nope/cartridges/save")
+async def save_nope_cartridge_endpoint(
+    request: NoPECartridgeSaveRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Prefill text/messages into a hybrid NoPE KV cache and persist as an SSD cartridge."""
+    import functools
+
+    from .nope_vm import (
+        build_nope_cartridge_sync,
+        extract_nope_engine_context,
+        is_nope_engine_busy,
+        resolve_nope_cartridge_path,
+        resolve_nope_max_context_tokens,
+        validate_nope_kv_scheme,
+    )
+
+    try:
+        resolve_nope_cartridge_path(request.name)
+        validate_nope_kv_scheme(request.kv_scheme)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if not (request.text and str(request.text)) and not request.messages:
+        raise HTTPException(
+            status_code=400,
+            detail="Either non-empty 'text' or 'messages' must be provided",
+        )
+    if request.excise is not None and len(request.excise) != 2:
+        raise HTTPException(
+            status_code=400,
+            detail="'excise' must be a 2-element [start_tok, end_tok] list",
+        )
+
+    async with _nope_api_lock:
+        lease = _LLMEngineLease()
+        try:
+            engine = await get_engine_for_model(request.model, lease=lease)
+            if is_nope_engine_busy(engine):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Engine is busy with active inference requests",
+                )
+            resolved_model = _serving_model_id(lease, request.model)
+            try:
+                (
+                    lm,
+                    tokenizer,
+                    layer_types,
+                    sliding_window,
+                    executor,
+                    stream,
+                ) = extract_nope_engine_context(engine)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            max_ctx = resolve_nope_max_context_tokens(engine, lm)
+
+            loop = asyncio.get_running_loop()
+            try:
+                return await loop.run_in_executor(
+                    executor,
+                    functools.partial(
+                        build_nope_cartridge_sync,
+                        lm=lm,
+                        tokenizer=tokenizer,
+                        layer_types=layer_types,
+                        sliding_window=sliding_window,
+                        name=request.name,
+                        model_id=resolved_model or (request.model or ""),
+                        text=request.text,
+                        messages=request.messages,
+                        description=request.description,
+                        excise=request.excise,
+                        min_tail=request.min_tail,
+                        kv_scheme=request.kv_scheme,
+                        max_context_tokens=max_ctx,
+                        stream=stream,
+                    ),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        finally:
+            await lease.release()
+
+
+@app.get("/v1/nope/cartridges")
+async def list_nope_cartridges_endpoint(
+    _: bool = Depends(verify_inference_api_key),
+):
+    """List saved NoPE KV cartridges in ~/.omlx/nope_cartridges/."""
+    from .nope_vm import list_nope_cartridges
+
+    cartridges = list_nope_cartridges()
+    return {"cartridges": cartridges, "count": len(cartridges)}
+
+
+@app.post("/v1/nope/cartridges/query")
+async def query_nope_cartridges_endpoint(
+    request: NoPECartridgeQueryRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Mount 1+ persisted NoPE KV cartridges in <1 ms (zero re-prefill) and run a query."""
+    import functools
+
+    from .nope_vm import (
+        MAX_NOPE_CARTRIDGES_PER_QUERY,
+        extract_nope_engine_context,
+        is_nope_engine_busy,
+        query_nope_cartridges_sync,
+        resolve_nope_cartridge_path,
+        resolve_nope_max_context_tokens,
+        validate_nope_kv_scheme,
+    )
+
+    try:
+        validate_nope_kv_scheme(request.kv_scheme)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if not request.cartridges:
+        raise HTTPException(
+            status_code=400,
+            detail="'cartridges' must contain at least one cartridge name",
+        )
+    if len(request.cartridges) > MAX_NOPE_CARTRIDGES_PER_QUERY:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'cartridges' accepts at most {MAX_NOPE_CARTRIDGES_PER_QUERY} cartridges per query",
+        )
+    for c_name in request.cartridges:
+        try:
+            st_path = resolve_nope_cartridge_path(c_name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        meta_path = st_path.with_suffix(st_path.suffix + ".json")
+        if not st_path.is_file() or not meta_path.is_file():
+            raise HTTPException(
+                status_code=404, detail=f"NoPE cartridge not found: {c_name}"
+            )
+
+    if not (request.prompt and str(request.prompt)) and not request.messages:
+        raise HTTPException(
+            status_code=400,
+            detail="Either non-empty 'prompt' or 'messages' must be provided",
+        )
+    if request.excise is not None and len(request.excise) != 2:
+        raise HTTPException(
+            status_code=400,
+            detail="'excise' must be a 2-element [start_tok, end_tok] list",
+        )
+    if request.temperature < 0.0:
+        raise HTTPException(
+            status_code=400, detail="'temperature' must be >= 0.0"
+        )
+    if request.max_tokens < 1:
+        raise HTTPException(
+            status_code=400, detail="'max_tokens' must be >= 1"
+        )
+
+    async with _nope_api_lock:
+        lease = _LLMEngineLease()
+        try:
+            engine = await get_engine_for_model(request.model, lease=lease)
+            if is_nope_engine_busy(engine):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Engine is busy with active inference requests",
+                )
+            resolved_model = _serving_model_id(lease, request.model)
+            try:
+                (
+                    lm,
+                    tokenizer,
+                    layer_types,
+                    sliding_window,
+                    executor,
+                    stream,
+                ) = extract_nope_engine_context(engine)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            max_ctx = resolve_nope_max_context_tokens(engine, lm)
+
+            loop = asyncio.get_running_loop()
+            try:
+                return await loop.run_in_executor(
+                    executor,
+                    functools.partial(
+                        query_nope_cartridges_sync,
+                        lm=lm,
+                        tokenizer=tokenizer,
+                        layer_types=layer_types,
+                        sliding_window=sliding_window,
+                        cartridges=request.cartridges,
+                        model_id=resolved_model or (request.model or ""),
+                        prompt=request.prompt,
+                        messages=request.messages,
+                        max_tokens=request.max_tokens,
+                        temperature=request.temperature,
+                        excise=request.excise,
+                        min_tail=request.min_tail,
+                        raw_prompt=request.raw_prompt,
+                        kv_scheme=request.kv_scheme,
+                        max_context_tokens=max_ctx,
+                        stream=stream,
+                    ),
+                )
+            except FileNotFoundError as e:
+                raise HTTPException(status_code=404, detail=str(e)) from e
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        finally:
+            await lease.release()
+
+
+@app.delete("/v1/nope/cartridges/{name:path}")
+async def delete_nope_cartridge_endpoint(
+    name: str,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Delete a saved NoPE KV cartridge (.safetensors + sidecar .json)."""
+    from .nope_vm import delete_nope_cartridge
+
+    try:
+        return delete_nope_cartridge(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
 @app.post("/v1/completions")
 async def create_completion(
     request: CompletionRequest,

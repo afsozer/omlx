@@ -30,6 +30,7 @@ most ``_GROUP_MAX_ROWS`` rows, and the always scored segments together at most
 from __future__ import annotations
 
 import logging
+import os
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -50,6 +51,8 @@ _RANGE_MIN_SCRIPT_SHARE = 0.9
 _RANGE_MIN_TOKENS = 8 * _SCAN_BLOCK_TOKENS
 _GROUP_MAX_ROWS = 32768
 _SELECTION_MAX_VOCAB_SHARE = 0.75
+_DEFAULT_MAX_COPY_ROWS = 32768
+_DEFAULT_PREFIX_ROWS = 63488  # + 2048 added = 65536 (exact multiple of 16384/64)
 # mlx: the multi-row quantized matmul kernels take output rows in whole tiles of 32
 _KERNEL_TILE_ROWS = 64
 # metal: the top-k kernels compile once per logit width
@@ -316,6 +319,34 @@ class DraftVocabulary:
         self._operands: dict[int, list[tuple[mx.array, mx.array, mx.array]]] = {}
         self._selections: dict[tuple[int, ...], Selection | None] = {}
 
+    @staticmethod
+    def _build_zero_copy_prefix(
+        head: nn.QuantizedLinear, vocab: int, first_added: int, prefix_rows: int
+    ) -> "DraftVocabulary | None":
+        tail_start = min(vocab, first_added) // _KERNEL_TILE_ROWS * _KERNEL_TILE_ROWS
+        prefix_stop = min(tail_start, prefix_rows // _KERNEL_TILE_ROWS * _KERNEL_TILE_ROWS)
+        if prefix_stop <= 0:
+            return None
+        segment_of = np.full((vocab,), _UNCOVERED, dtype=np.int32)
+        segments: list[_Segment] = [
+            _Segment(f"prefix[0:{prefix_stop}]", 0, prefix_stop)
+        ]
+        segment_of[:prefix_stop] = 0
+        always = [0]
+        if tail_start < vocab:
+            segment_of[tail_start:] = len(segments)
+            always.append(len(segments))
+            segments.append(_Segment(f"added[{tail_start}:{vocab}]", tail_start, vocab))
+        scored = sum(segments[i].rows for i in always)
+        if scored > _SELECTION_MAX_VOCAB_SHARE * vocab:
+            return None
+        logger.info(
+            "DFlash draft vocabulary (zero-copy prefix): %d of %d rows always scored (0 B copied)",
+            scored,
+            vocab,
+        )
+        return DraftVocabulary(head, segments, segment_of, always)
+
     @classmethod
     def build(
         cls, head, tokenizer, valid_vocab_size: int | None = None
@@ -323,7 +354,14 @@ class DraftVocabulary:
         """The vocabulary's segments, or None when scoring them would not pay.
 
         Head rows from ``valid_vocab_size`` on are padding and are never scored.
+        Set ``OMLX_DFLASH_VOCAB_MODE=off`` to disable, ``prefix`` to force
+        zero-copy ``[0:OMLX_DFLASH_VOCAB_PREFIX_ROWS] + added``, or ``copy``
+        to keep legacy gathered groups even above ``_GROUP_MAX_ROWS``.
         """
+        mode = os.environ.get("OMLX_DFLASH_VOCAB_MODE", "auto").strip().lower()
+        if mode in ("off", "0", "false", "none"):
+            logger.info("DFlash draft vocabulary disabled (OMLX_DFLASH_VOCAB_MODE=%s)", mode)
+            return None
         if not isinstance(head, nn.QuantizedLinear) or "bias" in head:
             return None
         vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
@@ -332,6 +370,11 @@ class DraftVocabulary:
             return None
         tokens, added = listed
         first_added = min(added)
+        prefix_rows = int(
+            os.environ.get("OMLX_DFLASH_VOCAB_PREFIX_ROWS", str(_DEFAULT_PREFIX_ROWS))
+        )
+        if mode in ("prefix", "slice", "slice64k"):
+            return cls._build_zero_copy_prefix(head, vocab, first_added, prefix_rows)
         scripts = [
             None if index >= first_added else token_script(token)
             for index, token in enumerate(tokens)
@@ -339,6 +382,19 @@ class DraftVocabulary:
         segments, segment_of, always = plan_segments(scripts, first_added)
         if not segments:
             return None
+        max_copy_rows = int(
+            os.environ.get(
+                "OMLX_DFLASH_VOCAB_MAX_COPY_ROWS", str(_DEFAULT_MAX_COPY_ROWS)
+            )
+        )
+        oversized_copy = any(
+            segments[idx].ids is not None and segments[idx].rows > max_copy_rows
+            for idx in always
+        )
+        if mode != "copy" and oversized_copy:
+            # Avoid duplicating hundreds of MiB of lm_head for a scattered
+            # leading group (e.g. Muse Glimmer's 138,946-row Latin group = 496 MiB).
+            return cls._build_zero_copy_prefix(head, vocab, first_added, prefix_rows)
         logger.info(
             "DFlash draft vocabulary: %d ranges, %d groups, %d of %d rows always scored",
             sum(1 for segment in segments if segment.ids is None),
