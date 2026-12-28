@@ -8,7 +8,10 @@ import sys
 import types
 
 import mlx.core as mx
+import numpy as np
 import pytest
+
+from omlx.custom_kernels.attention.gated_delta_blocks import gated_delta_blocks
 
 
 class _Tensor:
@@ -57,7 +60,7 @@ def _fresh_gdn_patch(monkeypatch):
     monkeypatch.setattr(patch, "_PATCHED", False, raising=False)
 
 
-def test_prefill_patch_routes_default_pipelined(monkeypatch):
+def test_prefill_patch_routes_default_blocks(monkeypatch):
     import omlx.custom_kernels.attention.gated_delta as kernels
     import omlx.patches.qwen35_gdn_chunked as patch
 
@@ -66,11 +69,11 @@ def test_prefill_patch_routes_default_pipelined(monkeypatch):
 
     calls = []
 
-    def pipelined(q, k, v, g, beta, state):
-        calls.append(("pipelined", g, beta, state))
-        return "pipelined_y", "pipelined_state"
+    def blocks(q, k, v, g, beta, state):
+        calls.append(("blocks", g, beta, state))
+        return "blocks_y", "blocks_state"
 
-    monkeypatch.setattr(kernels, "gated_delta_pipelined", pipelined)
+    monkeypatch.setattr(patch, "gated_delta_blocks", blocks)
     monkeypatch.setattr(
         kernels,
         "gated_delta_blocked_seq",
@@ -85,10 +88,10 @@ def test_prefill_patch_routes_default_pipelined(monkeypatch):
     v = _Tensor((1, 128, 48, 128))
     a = _Tensor((1, 128, 48))
     assert gd.gated_delta_update(q, k, v, a, object(), object(), object()) == (
-        "pipelined_y",
-        "pipelined_state",
+        "blocks_y",
+        "blocks_state",
     )
-    assert calls == [("pipelined", "g", "beta", None)]
+    assert calls == [("blocks", "g", "beta", None)]
 
 
 def test_prefill_patch_blocked_seq_impl_opt_in(monkeypatch):
@@ -318,11 +321,11 @@ def test_prefill_patch_preserves_cache_owned_kernel_dispatch(monkeypatch):
     final = mx.ones_like(initial)
     calls = []
 
-    def pipelined(q, k, v, g, beta, state):
+    def blocks(q, k, v, g, beta, state):
         calls.append(state)
         return v, final
 
-    monkeypatch.setattr(kernels, "gated_delta_pipelined", pipelined)
+    monkeypatch.setattr(patch, "gated_delta_blocks", blocks)
     assert patch.apply_qwen35_gdn_prefill_patch()
     cache = ArraysCache(2)
     cache[1] = initial
@@ -439,6 +442,27 @@ def test_pipelined_split_prefill_equals_one_shot():
     assert mx.array_equal(s_b, s_all).item()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+@pytest.mark.parametrize("T", [16, 64, 101])
+@pytest.mark.parametrize("Hv", [16, 48])
+def test_block_scan_matches_fp64_reference(T, Hv):
+    q, k, v, g, beta, state = _gdn_inputs(1, T, 16, Hv, mx.bfloat16, seed=T)
+    y, s = gated_delta_blocks(q, k, v, g, beta, state)
+    y_ref, s_ref = _gdn_reference_fp64(q, k, v, g, beta, state)
+    y_error = np.array(y.astype(mx.float32)) - y_ref
+    assert np.sqrt((y_error**2).mean() / (y_ref**2).mean()) < 3e-3
+    assert np.abs(np.array(s) - s_ref).max() < 1e-6 * np.abs(s_ref).max()
+
+    half = T // 32 * 16
+    if half:
+        head = [x[:, :half] for x in (q, k, v, g, beta)]
+        y_a, s_a = gated_delta_blocks(*head, state)
+        tail = [x[:, half:] for x in (q, k, v, g, beta)]
+        y_b, s_b = gated_delta_blocks(*tail, s_a)
+        assert mx.array_equal(mx.concatenate([y_a, y_b], axis=1), y).item()
+        assert mx.array_equal(s_b, s).item()
+
+
 def test_pipelined_falls_back_for_unsupported_layouts(monkeypatch):
     import omlx.custom_kernels.attention.gated_delta as gdn
 
@@ -497,7 +521,7 @@ def test_prefill_patch_auto_routes_mlx_nax_at_and_above_threshold(monkeypatch):
     assert nax_calls == [((1, 2048, 16, 128), (1, 2048, 32, 128), None)]
 
 
-def test_prefill_patch_auto_keeps_pipelined_below_nax_threshold(monkeypatch):
+def test_prefill_patch_auto_keeps_blocks_below_nax_threshold(monkeypatch):
     import omlx.custom_kernels.attention.gated_delta as kernels
     import omlx.patches.qwen35_gdn_chunked as patch
 
@@ -512,11 +536,16 @@ def test_prefill_patch_auto_keeps_pipelined_below_nax_threshold(monkeypatch):
         lambda *args, **kwargs: pytest.fail("NAX should not run for T<2048 in auto mode"),
         raising=False,
     )
-    pipe_calls = []
+    block_calls = []
+    monkeypatch.setattr(
+        patch,
+        "gated_delta_blocks",
+        lambda *args: block_calls.append(args[0].shape) or ("blocks_y", "blocks_state"),
+    )
     monkeypatch.setattr(
         kernels,
         "gated_delta_pipelined",
-        lambda *args: pipe_calls.append(args[0].shape) or ("pipe_y", "pipe_state"),
+        lambda *args: pytest.fail("pipelined should not run when auto falls back to blocks"),
     )
 
     assert patch.apply_qwen35_gdn_prefill_patch() is True
@@ -524,10 +553,10 @@ def test_prefill_patch_auto_keeps_pipelined_below_nax_threshold(monkeypatch):
     v = _Tensor((1, 1024, 32, 128))
     a = _Tensor((1, 1024, 32))
     assert gd.gated_delta_update(q, q, v, a, object(), object(), object()) == (
-        "pipe_y",
-        "pipe_state",
+        "blocks_y",
+        "blocks_state",
     )
-    assert pipe_calls == [(1, 1024, 16, 128)]
+    assert block_calls == [(1, 1024, 16, 128)]
 
 
 def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_and_env_override(
@@ -541,6 +570,12 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
     monkeypatch.delenv("OMLX_GDN_PREFILL_IMPL", raising=False)
     monkeypatch.delenv("OMLX_GDN_NAX_MIN_T", raising=False)
 
+    block_calls = []
+    monkeypatch.setattr(
+        patch,
+        "gated_delta_blocks",
+        lambda *args: block_calls.append(args[0].shape) or ("blocks_y", "blocks_state"),
+    )
     pipe_calls = []
     monkeypatch.setattr(
         kernels,
@@ -550,7 +585,7 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
     monkeypatch.setattr(
         patch.mx.fast,
         "gated_delta_update",
-        lambda *args, **kwargs: pytest.fail("should have routed to pipelined fallback"),
+        lambda *args, **kwargs: pytest.fail("should have routed to blocks fallback"),
         raising=False,
     )
 
@@ -561,7 +596,7 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
     v_bad_h = _Tensor((1, 4096, 16, 128))
     assert gd.gated_delta_update(
         q_bad_h, q_bad_h, v_bad_h, _Tensor((1, 4096, 16)), None, None, None
-    ) == ("pipe_y", "pipe_state")
+    ) == ("blocks_y", "blocks_state")
 
     # 2. float32 dtype at T=4096 with supported heads
     q_f32 = _Tensor((1, 4096, 16, 128))
@@ -570,7 +605,7 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
     v_f32.dtype = mx.float32
     assert gd.gated_delta_update(
         q_f32, q_f32, v_f32, _Tensor((1, 4096, 32)), None, None, None
-    ) == ("pipe_y", "pipe_state")
+    ) == ("blocks_y", "blocks_state")
 
     # 3. Missing mx.fast.gated_delta_update attribute (e.g. MLX 0.32.5)
     monkeypatch.delattr(patch.mx.fast, "gated_delta_update", raising=False)
@@ -578,7 +613,7 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
     v_ok = _Tensor((1, 4096, 32, 128))
     assert gd.gated_delta_update(
         q_ok, q_ok, v_ok, _Tensor((1, 4096, 32)), None, None, None
-    ) == ("pipe_y", "pipe_state")
+    ) == ("blocks_y", "blocks_state")
 
     # 4. Explicit OMLX_GDN_PREFILL_IMPL=pipelined override even when API is present
     monkeypatch.setattr(patch, "_PATCHED", False)
@@ -594,4 +629,5 @@ def test_prefill_patch_auto_falls_back_for_unsupported_heads_fp32_missing_api_an
         q_ok, q_ok, v_ok, _Tensor((1, 4096, 32)), None, None, None
     ) == ("pipe_y", "pipe_state")
 
-    assert len(pipe_calls) == 4
+    assert len(block_calls) == 3
+    assert len(pipe_calls) == 1

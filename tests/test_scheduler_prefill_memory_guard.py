@@ -1300,13 +1300,6 @@ def _attach_qwen4_profile(scheduler: Scheduler) -> None:
 
 
 def test_qwen4_admission_prices_the_gathered_route():
-    """Admission prices the floor chunk by the shared execution predicate.
-
-    Execution gathers every text chunk, with or without images elsewhere in
-    the prompt, so the request's media type must not change the admission
-    price. Image-region chunks are re-priced exactly by the per-chunk guard,
-    which sees each real chunk's mRoPE position_ids.
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     current = 147 * 1024**3
@@ -1345,44 +1338,22 @@ def test_qwen4_pricing_tracks_execution_route():
     # Without position info the chunk is assumed text: execution gathers it.
     assert route(query_tokens=2048, cache_tokens=2048) is True
 
-    # VLM text chunks (broadcast-identical mRoPE planes) gather exactly like
-    # execution; image-region chunks (differing planes) stay dense-priced.
-    n = 32
-    equal = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing[2] = differing[2] + 1
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
-
     # Both float and quantized singleton QSA caches run on the gathered prefill
-    # route; non-singleton or foreign QSA caches stay dense-priced.
+    # route; foreign QSA caches stay dense-priced.
     class _OtherQSACache:
         def reserve_index_capacity(self, tokens):
             del tokens
 
+    assert route(
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAKVCache()]
+    ) is True
+    assert route(
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAQuantizedKVCache()]
+    ) is True
     assert (
         route(
-            query_tokens=n,
+            query_tokens=32,
             cache_tokens=2048,
-            position_ids=equal,
-            prompt_cache=[QSAKVCache()],
-        )
-        is True
-    )
-    assert (
-        route(
-            query_tokens=n,
-            cache_tokens=2048,
-            position_ids=equal,
-            prompt_cache=[QSAQuantizedKVCache()],
-        )
-        is True
-    )
-    assert (
-        route(
-            query_tokens=n,
-            cache_tokens=2048,
-            position_ids=equal,
             prompt_cache=[_OtherQSACache()],
         )
         is False
@@ -1414,12 +1385,6 @@ def test_qwen4_preflight_doors_admit_at_the_gathered_price():
 
 
 def test_qwen4_image_request_preflight_admits_at_gathered_price():
-    """Image-bearing requests admit at the gathered price.
-
-    Their text chunks execute gathered; the mid-prefill guard prices the
-    actual image-region chunks dense via their mRoPE position_ids (covered
-    by test_qwen4_pricing_tracks_execution_route).
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     scheduler._prefill_memory_guard = True

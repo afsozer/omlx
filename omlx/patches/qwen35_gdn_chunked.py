@@ -2,16 +2,14 @@
 # ruff: noqa: N803, N806
 """Route Qwen3.5/3.6/4 Gated DeltaNet prefill to an optimized Metal kernel.
 
-Default route (``_IMPL = "auto"``): routes long ``bf16``/``fp16`` prefill
-(``T >= _NAX_MIN_T``, default 2048) with NAX-supported head layouts to upstream
-``mx.fast.gated_delta_update`` (#5074 NAX kernel), and uses ``gated_delta_pipelined``
-below the threshold or for unsupported dtypes/layouts. ``_IMPL = "pipelined"``
-(or ``OMLX_GDN_PREFILL_IMPL=pipelined``) reverts cleanly to the pipelined path.
-
-Layouts ``gated_delta_pipelined`` does not cover run ``gated_delta_blocked_seq``:
-threadgroup-staged k/q/v blocks, register-resident state, Dv/32 split,
-fp32-exact state (rel-err ~5e-8). Both kernels assume 128-wide heads, so the
-route only engages for Dk = Dv = 128.
+Default route (``_IMPL = "auto"``): chooses between upstream
+``gated_delta_blocks`` (matrix products over blocks of 16 rows for ``B==1``),
+``mx.fast.gated_delta_update`` (MLX native NAX kernel for long ``bf16``/``fp16``
+prefill when ``T >= _NAX_MIN_T``), and ``gated_delta_pipelined`` (the exact
+sequential recurrence with 8 lanes per value row, 16-row threadgroups and a
+software-pipelined, unrolled 12-token block). Layouts that those do not cover
+run ``gated_delta_blocked_seq``. All assume 128-wide heads, so the route only
+engages for Dk = Dv = 128.
 
 Optional route (``_IMPL = "chunked"``): the FLA chunked WY-representation
 kernels — accuracy-validated but slower than the stock kernel E2E; kept for
@@ -27,10 +25,12 @@ import os
 
 import mlx.core as mx
 
+from omlx.custom_kernels.attention.gated_delta_blocks import gated_delta_blocks
+
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Prefill kernel: "auto" | "nax" | "pipelined" | "blocked_seq" | "chunked".
+# Prefill kernel: "auto" | "blocks" | "nax" | "pipelined" | "blocked_seq" | "chunked".
 _IMPL = "auto"
 # Minimum prefill length that takes the Metal kernel.
 _MIN_T = 64
@@ -76,6 +76,7 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
     )
 
     kernels = {
+        "blocks": gated_delta_blocks,
         "pipelined": gated_delta_pipelined,
         "chunked": gated_delta_chunked_metal,
         "blocked_seq": gated_delta_blocked_seq,
@@ -83,7 +84,7 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
     impl = os.environ.get("OMLX_GDN_PREFILL_IMPL", _IMPL).strip().lower()
     nax_min_t = int(os.environ.get("OMLX_GDN_NAX_MIN_T", _NAX_MIN_T))
     fast_prefill = (
-        kernels["pipelined"] if impl in ("auto", "nax") else kernels[impl]
+        kernels["blocks"] if impl in ("auto", "nax") else kernels[impl]
     )
 
     def gated_delta_update_metal(

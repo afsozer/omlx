@@ -17,8 +17,8 @@ Two engines are available (controlled dynamically via ``OMLX_SUFFIX_SAM``):
      unique occurrences (``prev_occ == 1``) can trigger early on 6-8 token
      identifiers, paths, JSON schemas, and citations while common multi-match
      boilerplate still requires 12+ tokens.
-   - Faster verbatim escalation to 16-row windows (``MAX_COPY = 15``) once a
-     unique 16-token match or back-to-back verbatim run is detected.
+   - Supports both 16-row verbatim windows (``MAX_COPY = 15``) and upstream
+     wide-copy escalation (63, 255, then 511 tokens) when ``wide_limit`` allows.
    - Cross-turn 32K ``SessionRingBank`` (``OMLX_SAM_SESSION_RING != "0"``)
      retaining recent committed outputs per model/vocab across turns.
    - Post-draft MTP/DSpark-Anchored Suffix Extension
@@ -28,7 +28,11 @@ Two engines are available (controlled dynamically via ``OMLX_SUFFIX_SAM``):
      tail signal check so non-matching prose pays zero extra GPU syncs.
 
 2. ``ContextCopy`` (stock 3-gram numpy lookup; used when ``OMLX_SUFFIX_SAM=0``
-   or when the compiled shared library is unavailable).
+   or when the compiled shared library is unavailable). Follows TensorFold's
+   ``SuffixLookupProposer`` (MIT): 12-token match entry, 32 most recent
+   occurrences, 7-token narrow copies (or drafter block size), 15-token wide
+   copies, and 63/255/511-token wide escalation on targets that verify longer
+   windows.
 """
 
 from __future__ import annotations
@@ -46,16 +50,18 @@ logger = logging.getLogger(__name__)
 
 # One verify window carries the pending token plus the drafts. Qwen4-Exp's
 # row-exact verify kernels (MoE routed window, router, row-exact qmv, fused
-# attention, GDN verify, hyper-connections) and Inkling 2's compiled verify
-# cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
+# attention, GDN verify, hyper-connections), Inkling 2's compiled verify and
+# Muse cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
 # costs about 55% of a 16-row one (M5 Ultra), so the wide window is kept for
 # verbatim runs, where it is accepted whole. Other targets keep 8-row windows
 # (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
 # stay at 7 tokens.
 MAX_COPY = 15
+_WIDE_COPIES = ((15, MAX_COPY), (30, 63), (64, 255), (64, 511))
 _NARROW_COPY = 7
 _MAX_MATCH = 64
 _ENTER_MATCH = 12
+_DRAFTER_ENTER_MATCH = 8
 _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
@@ -312,18 +318,29 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        block: int | None = None,
     ) -> None:
-        """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
+        """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
+
+        ``block``: tokens of the drafter's block, which a narrow copy fills.
+        """
         self._wide_window = wide_window
-        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._narrow_copy = block or _NARROW_COPY
+        self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
+        if wide_after_one_window:
+            self._enter_match = _DRAFTER_ENTER_MATCH
+            self._wide_match = _DRAFTER_ENTER_MATCH + _NARROW_COPY
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
         self._recent: Dict[int, List[int]] = {}
         self._misses = 0
         self._quiet = 0
-        self._wide = False
+        self._whole_copies = 0
 
     @property
     def wide_window(self) -> bool:
@@ -352,12 +369,13 @@ class ContextCopy:
         ``history`` (about 3 ms per 44K prompt tokens on M5 Ultra).
         """
         ids = self._ids
-        rebuilt = len(ids) != len(history) or (ids and ids[-1] != history[-1])
+        known = len(ids)
+        rebuilt = not 0 < known <= len(history) or ids[-1] != history[known - 1]
         if rebuilt:
             self._rebuild(history)
             ids = self._ids
         recent = self._recent
-        for token in committed:
+        for token in [*history[len(ids) :], *committed]:
             ids.append(token)
             end = len(ids) - 1
             if end >= 2:
@@ -380,7 +398,7 @@ class ContextCopy:
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= _ENTER_MATCH:
+        if limit < _MIN_COPY or n <= self._enter_match:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
@@ -403,20 +421,27 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
-        if best_len < _ENTER_MATCH:
+        if best_len < self._enter_match:
             return []
-        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
+        verbatim = (
+            self._wide_window and self._whole_copies and best_len >= self._wide_match
+        )
         if verbatim:
-            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+            widest = max(
+                width
+                for matched, width in _WIDE_COPIES[: self._whole_copies]
+                if best_len >= matched
+            )
+            take = min(limit if wide_limit is None else wide_limit, widest)
         else:
-            take = min(limit, _NARROW_COPY)
+            take = min(limit, self._narrow_copy)
         copied = ids[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
-        self._wide = accepted == drafted
+        self._whole_copies = self._whole_copies + 1 if accepted == drafted else 0
         if accepted:
             self._misses = 0
             return
@@ -458,12 +483,14 @@ class SamContextCopy:
         wide_after_one_window: bool = False,
         session_key: Optional[str] = None,
         is_moe: bool = False,
+        block: Optional[int] = None,
     ) -> None:
         self._lib = lib
         self._wide_window = wide_window
         self._wide_after_one = wide_after_one_window
         self._session_key = session_key
         self._is_moe = is_moe
+        self._narrow_copy = block or _NARROW_COPY
         self._handle = lib.sam_create(4096)
         self._ids: List[int] = []
         self._turn_out: List[int] = []
@@ -471,11 +498,12 @@ class SamContextCopy:
         self._misses = 0
         self._quiet = 0
         self._wide = False
+        self._whole_copies = 0
         self._anchor_misses = 0
         self._anchor_probe_misses = 0
         self._anchor_quiet = 0
         self._last_tail: Tuple[int, int, int] = (0, -1, 0)  # (len, prev_end, prev_occ)
-        self._copy_buf = np.empty(MAX_COPY + 1, dtype=np.int32)
+        self._copy_buf = np.empty(513, dtype=np.int32)
 
     def __del__(self) -> None:
         try:
@@ -512,7 +540,7 @@ class SamContextCopy:
     def _copy_from_request(self, prev_end: int, want: int) -> List[int]:
         if want < _MIN_COPY or prev_end < 0:
             return []
-        cap = min(want, MAX_COPY)
+        cap = min(want, len(self._copy_buf) - 1)
         got = self._lib.sam_copy_following(
             self._handle,
             prev_end,
@@ -563,8 +591,20 @@ class SamContextCopy:
             return []
 
         is_block = wide_limit is not None
-        wide_cap = min(limit if wide_limit is None else wide_limit, MAX_COPY)
         ml, pe, po = self._last_tail
+        raw_wide = limit if wide_limit is None else wide_limit
+        if raw_wide > MAX_COPY and self._whole_copies > 0:
+            matched_thresholds = [
+                width
+                for matched, width in _WIDE_COPIES[: self._whole_copies]
+                if ml >= matched or (po == 1 and ml >= max(12, matched // 2))
+            ]
+            if matched_thresholds:
+                wide_cap = min(raw_wide, max(matched_thresholds))
+            else:
+                wide_cap = min(raw_wide, MAX_COPY)
+        else:
+            wide_cap = min(raw_wide, MAX_COPY)
 
         # 1. Request SAM lookup (exact longest earlier match over full context).
         if pe >= 0:
@@ -573,7 +613,7 @@ class SamContextCopy:
                     # Sparse MoE (e.g. 256 experts / 8 active): each rejected draft
                     # token wakes up additional cold experts across all MoE layers.
                     # Keep narrow 5-7 token copies high-precision (unique >= 8 or
-                    # general >= 12) and reserve 15-token wide windows strictly for
+                    # general >= 12) and reserve wide windows strictly for
                     # confirmed verbatim runs (_wide + >= 20, or unique >= 28).
                     qualifies = (ml >= _ENTER_MATCH) or (po == 1 and ml >= 10)
                     if qualifies:
@@ -583,7 +623,7 @@ class SamContextCopy:
                         if verbatim:
                             take = wide_cap
                         elif ml >= _ENTER_MATCH:
-                            take = min(limit, _NARROW_COPY)
+                            take = min(limit, self._narrow_copy)
                         else:
                             take = min(limit, _UNIQUE_SHORT_TAKE)
                         copied = self._copy_from_request(pe, take)
@@ -602,7 +642,7 @@ class SamContextCopy:
                         if verbatim:
                             take = wide_cap
                         elif ml >= _ENTER_MATCH or (po == 1 and ml >= 8):
-                            take = min(limit, _NARROW_COPY)
+                            take = min(limit, self._narrow_copy)
                         else:
                             take = min(limit, _UNIQUE_SHORT_TAKE)
                         copied = self._copy_from_request(pe, take)
@@ -610,7 +650,7 @@ class SamContextCopy:
                             return copied
             else:
                 # Block drafter (DSpark/DFlash): replace block on strong match,
-                # or jump straight to 15-token wide window on confirmed verbatim runs.
+                # or jump straight to a wide window on confirmed verbatim runs.
                 qualifies = (ml >= _ENTER_MATCH) or (
                     po == 1 and ml >= _UNIQUE_ENTER_BLOCK
                 )
@@ -625,7 +665,7 @@ class SamContextCopy:
                             or (po == 1 and ml >= 16)
                             or ml >= 24
                         )
-                    take = wide_cap if verbatim else min(limit, _NARROW_COPY)
+                    take = wide_cap if verbatim else min(limit, self._narrow_copy)
                     copied = self._copy_from_request(pe, take)
                     if copied:
                         return copied
@@ -641,8 +681,8 @@ class SamContextCopy:
                 if self._wide_window and (
                     (self._wide and sml >= 16) or (spo == 1 and sml >= 20)
                 ):
-                    return wide_cap
-                return min(limit, _NARROW_COPY)
+                    return min(wide_cap, MAX_COPY)
+                return min(limit, self._narrow_copy)
 
             _, _, copied = bank.query_and_copy(
                 probe,
@@ -656,7 +696,9 @@ class SamContextCopy:
         return []
 
     def observe(self, accepted: int, drafted: int) -> None:
-        self._wide = accepted == drafted and drafted > 0
+        whole = accepted == drafted and drafted > 0
+        self._wide = whole
+        self._whole_copies = self._whole_copies + 1 if whole else 0
         if accepted:
             self._misses = 0
             return
@@ -764,6 +806,7 @@ class SamContextCopy:
             if ext_acc == ext_len:
                 # Full anchored verbatim run accepted — prime wide mode!
                 self._wide = True
+                self._whole_copies = max(self._whole_copies, 1)
             return
         self._anchor_misses += 1
         if self._anchor_misses >= _ANCHOR_MISSES_BEFORE_QUIET:
@@ -787,6 +830,7 @@ def make_context_copy(
     wide_after_one_window: bool = False,
     session_key: Optional[str] = None,
     is_moe: bool = False,
+    block: Optional[int] = None,
 ):
     """Instantiate SamContextCopy when enabled & available, else stock ContextCopy."""
     if suffix_sam_enabled():
@@ -798,8 +842,10 @@ def make_context_copy(
                 wide_after_one_window=wide_after_one_window,
                 session_key=session_key,
                 is_moe=is_moe,
+                block=block,
             )
     return ContextCopy(
         wide_window=wide_window,
         wide_after_one_window=wide_after_one_window,
+        block=block,
     )

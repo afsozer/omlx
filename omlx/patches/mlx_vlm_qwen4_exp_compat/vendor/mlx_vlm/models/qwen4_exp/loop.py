@@ -203,8 +203,14 @@ class LoopAdapter:
     def _precompute_f32(self) -> None:
         """Pre-fold constant FP32 scales and per-pass gates once at init."""
         w = self.weights
-        self._ws_scale_s = 1.0 + w["workspace_entry.norm_s.weight"].astype(mx.float32)
-        self._ws_scale_a = 1.0 + w["workspace_entry.norm_a.weight"].astype(mx.float32)
+        if "workspace_entry.norm_s.weight" in w:
+            self._ws_scale_s = 1.0 + w["workspace_entry.norm_s.weight"].astype(mx.float32)
+        else:
+            self._ws_scale_s = None
+        if "workspace_entry.norm_a.weight" in w:
+            self._ws_scale_a = 1.0 + w["workspace_entry.norm_a.weight"].astype(mx.float32)
+        else:
+            self._ws_scale_a = None
         self._ws_gates: dict[int, tuple[mx.array, mx.array]] = {}
         self._mix_scales: dict[int, mx.array] = {}
         self._mix_gates: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
